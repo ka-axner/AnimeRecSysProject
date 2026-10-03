@@ -72,6 +72,10 @@ lf_anime = lf_anime.join(
 print("Incorrect links deleted\n")
 
 
+# Подсчет распределения популярности аниме
+dist = lf_rates.group_by("anime_id").agg(pl.len().alias("anime rates count"))
+
+
 # Удаление дубликатов
 lf_users = lf_users.unique(subset=["id"], keep="last")
 lf_rates = lf_rates.unique(subset=["user_id", "anime_id"], keep="last")
@@ -130,6 +134,20 @@ train_rates = train_rates.join(
     how="semi",
 )
 print("Filtered train rates\n")
+
+
+# Dropping status
+train_rates.drop("status")
+val_rates.drop("status")
+
+
+# Adding popularity distribution to anime table
+lf_anime.join(
+    dist.select("anime_id", "anime rates count"),
+    left_on="anime_id",
+    right_on="anime_id",
+    how="left",
+)
 
 
 # Подсчет статистики и сохранение
