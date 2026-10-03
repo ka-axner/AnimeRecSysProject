@@ -2,7 +2,7 @@
 import polars as pl
 
 TRAIN_SHARE = 0.9
-MIN_RATES_PER_USER = 10
+MIN_RATES_PER_USER = 5
 MIN_RATES_PER_ANIME = 100
 
 
@@ -17,7 +17,7 @@ lf_rates = pl.scan_parquet(RAW_RATES_PATH)
 
 # Удаление аномальных значений score
 lf_anime = lf_anime.filter(
-    pl.col("score") <= 10 && pl.col("score") >= 0
+    pl.col("score") <= 10 and pl.col("score") >= 0
 )
 
 
