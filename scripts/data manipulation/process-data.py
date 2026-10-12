@@ -72,10 +72,6 @@ lf_anime = lf_anime.join(
 print("Incorrect links deleted\n")
 
 
-# Подсчет распределения популярности аниме
-dist = lf_rates.group_by("anime_id").agg(pl.len().alias("anime rates count"))
-
-
 # Удаление дубликатов
 lf_users = lf_users.unique(subset=["id"], keep="last")
 lf_rates = lf_rates.unique(subset=["user_id", "anime_id"], keep="last")
@@ -119,6 +115,11 @@ lf_train_rates = pl.scan_parquet(TEMPORARY_TRAIN_PATH)
 lf_val_rates   = pl.scan_parquet(TEMPORARY_VAL_PATH)
 #---
 
+
+# Подсчет распределения популярности аниме
+dist = train_rates.group_by("anime_id").agg(pl.len().alias("anime_rates_count"))
+
+
 # Удаление пользователей с rates < N в train
 train_rates = train_rates.join(
     train_rates.group_by("user_id").agg(pl.len()).filter(pl.col("len") >= MIN_RATES_PER_USER),
@@ -136,21 +137,31 @@ train_rates = train_rates.join(
 print("Filtered train rates\n")
 
 
+# Удаление всех пользователей в val, которых нет в train
+val_rates = val_rates.join(
+    train_rates,
+    left_on="user_id",
+    right_on="user_id",
+    how="semi",
+)
+
+
 # Dropping status
 train_rates.drop("status")
 val_rates.drop("status")
 
 
 # Adding popularity distribution to anime table
-lf_anime.join(
-    dist.select("anime_id", "anime rates count"),
-    left_on="anime_id",
+lf_anime = lf_anime.join(
+    dist.select("anime_id", "anime_rates_count"),
+    left_on="id",
     right_on="anime_id",
     how="left",
 )
 
 
 # Подсчет статистики и сохранение
+print(lf_anime.collect_schema().names())
 lf_anime.sink_parquet(PROCESSED_ANIME_PATH, engine="streaming")
 lf_users.sink_parquet(PROCESSED_USERS_PATH, engine="streaming")
 del lf_anime, lf_users
