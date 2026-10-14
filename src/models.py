@@ -20,6 +20,7 @@ class BaselinePopularityModel:
             .sort_values(ascending=False)
             .index.tolist()
         )
+        self.popular_ids = anime_df.filter(items=["anime_id", "anime_rates_count"]).index.tolist()
 
     def predict_batch(self, rates_df: pd.DataFrame, k: int) -> list[list]:
         predictions = []
@@ -50,7 +51,7 @@ class ALS:
             factors=64,
             regularization=0.05,
             alpha=40,
-            iterations=5,
+            iterations=20,
             num_threads=4,
             calculate_training_loss=True,
         )
@@ -109,10 +110,30 @@ class ALS:
         ids, scores = self.model.recommend(user_id, self.user_item_matrix[user_id], N=k)
         return [self.i_vocab[i] for i in ids]  # внутренние индексы -> anime_id
 
-
     def predict_batch(self, rates_df: pd.DataFrame, k: int) -> list[list]:
+        rows = {}
         predictions = []
-        for user in tqdm(rates_df["user_id"], total=len(rates_df)):
-            ids = self.predict(user, k)
-            predictions.append(ids)
+
+        for uid, anime_id in tqdm(
+                zip(rates_df["user_id"], rates_df["anime_id"]),
+                total=len(rates_df), desc="Predicting",
+        ):
+            if uid not in self.u_map.index:
+                predictions.append([0] * k)
+                continue
+
+            u = int(self.u_map.at[uid])
+
+            if u not in rows:
+                rows[u] = self.user_item_matrix[u].copy()
+
+            ids, _ = self.model.recommend(u, rows[u], N=k,
+                                          filter_already_liked_items=True)
+            predictions.append([self.i_vocab[i] for i in ids])
+
+            # Adding val history
+            if anime_id in self.i_map.index:
+                i = int(self.i_map.at[anime_id])
+                rows[u][0, i] = 1.0
+
         return predictions

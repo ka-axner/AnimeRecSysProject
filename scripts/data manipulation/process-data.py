@@ -117,7 +117,9 @@ lf_val_rates   = pl.scan_parquet(TEMPORARY_VAL_PATH)
 
 
 # Подсчет распределения популярности аниме
-dist = train_rates.group_by("anime_id").agg(pl.len().alias("anime_rates_count"))
+dist = train_rates.filter(
+    pl.col("created_at")
+).group_by("anime_id").agg(pl.len().alias("anime_rates_count"))
 
 
 # Удаление пользователей с rates < N в train
