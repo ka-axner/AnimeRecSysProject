@@ -57,7 +57,7 @@ if __name__ == "__main__":
     #    print(f"k={k}:", metrics[k])
 
     # 2) ALS
-    checkpoint_path = os.path.join(CHECKPOINTS_PATH, "ALS/2026-10-14_08-02-57")
+    checkpoint_path = os.path.join(CHECKPOINTS_PATH, "ALS/2026-10-14_08-28-40")
     model = models.ALS()
     model.load(path=checkpoint_path)
     metrics = run_evaluation(model, val_df, TOP_K_OPTIONS)
