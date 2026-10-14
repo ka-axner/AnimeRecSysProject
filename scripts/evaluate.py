@@ -1,14 +1,15 @@
+import os
+
 from pyarrow.lib import timestamp
 
 import src.models as models
 import pandas as pd
-import numpy as np
-from tqdm import tqdm
 
-
+CHECKPOINTS_PATH = "../models/"
 DATA_FOLDER = f"../data/processed/2026-10-09 -- 15"
-rates_df = pd.read_parquet(f"{DATA_FOLDER}/val.parquet")
+val_df = pd.read_parquet(f"{DATA_FOLDER}/val.parquet")
 anime_df = pd.read_parquet(f"{DATA_FOLDER}/anime.parquet")
+
 TOP_K_OPTIONS = [10, 20, 100]
 
 def calculate_metrics(preds: list[list], labels: list, ks: list[int]):
@@ -32,9 +33,12 @@ def calculate_metrics(preds: list[list], labels: list, ks: list[int]):
     return metrics
 
 
-def run_evaluation(model, rates_df: pd.DataFrame, ks: list[int]) -> dict:
+def run_evaluation(model, val_df: pd.DataFrame, ks: list[int]) -> dict:
     # Важно: сортировка по пользователю и времени — инкрементальная история работает
-    rates_sorted = rates_df.sort_values(["user_id", "created_at"]).reset_index(drop=True)
+    rates_sorted = val_df.sort_values(["user_id", "created_at"]).reset_index(drop=True)
+
+    # Sampling to reduce evaluation time
+    rates_sorted = rates_sorted.sample(n=200_000, random_state=111)
 
     max_k = max(ks)
     predictions = model.predict_batch(rates_sorted, max_k)
@@ -44,8 +48,20 @@ def run_evaluation(model, rates_df: pd.DataFrame, ks: list[int]) -> dict:
 
 
 if __name__ == "__main__":
-    model = models.BaselinePopularityModel(rates_df, anime_df)
-    metrics = run_evaluation(model, rates_df, TOP_K_OPTIONS)
+    # 1) Popularity-based recommendation
+    #model = models.BaselinePopularityModel(val_df, anime_df)
+    #metrics = run_evaluation(model, val_df, TOP_K_OPTIONS)
 
+    #print("Popularity-based: \n")
+    #for k in TOP_K_OPTIONS:
+    #    print(f"k={k}:", metrics[k])
+
+    # 2) ALS
+    checkpoint_path = os.path.join(CHECKPOINTS_PATH, "ALS/2026-10-14_08-02-57")
+    model = models.ALS()
+    model.load(path=checkpoint_path)
+    metrics = run_evaluation(model, val_df, TOP_K_OPTIONS)
+
+    print("ALS: \n")
     for k in TOP_K_OPTIONS:
         print(f"k={k}:", metrics[k])
