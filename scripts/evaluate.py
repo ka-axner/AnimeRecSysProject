@@ -47,7 +47,7 @@ def run_evaluation(model, val_df: pd.DataFrame, ks: list[int]) -> dict:
     # Sampling users to reduce evaluation time.
     users = val_df["user_id"].unique()
     rng = np.random.default_rng(111)
-    sampled_users = rng.choice(users, size=min(10_000, len(users)), replace=False)
+    sampled_users = rng.choice(users, size=10_000, replace=False)
 
     rates_sorted = (
         val_df[val_df["user_id"].isin(sampled_users)]

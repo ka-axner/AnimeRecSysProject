@@ -8,6 +8,8 @@ TRAIN_SHARE = 0.9
 MIN_RATES_PER_USER = 5
 MIN_RATES_PER_ANIME = 40
 ALLOWED_STATUSES = ["completed", "watching"]
+FEATURE_UPDATE_CADENCE = "1w"
+AVG_ANIME_SCORE = 7.663 # Без учета нулей, взято из analysis.ipynb, LATER: REPLACE WITH ONLINE AVG COUNTING HERE
 
 NOW = str(datetime.datetime.now().date()) + " -- " + str(datetime.datetime.now().hour)
 
@@ -39,7 +41,8 @@ lf_rates_len_initial = lf_rates.select("rate_id").count().collect(engine="stream
 
 # Удаление аномальных значений score
 lf_anime = lf_anime.filter(
-    pl.col("score").is_between(0, 10)
+    pl.col("score").is_between(0, 10, closed="right"),
+    pl.col("score").is_not_null(),
 )
 print("Anomalous scores deleted\n")
 
@@ -49,10 +52,6 @@ lf_rates = lf_rates.filter(
     pl.col("status").is_in(ALLOWED_STATUSES),
 )
 print("Ensured allowed statuses\n")
-
-
-# Удаление пропусков
-#---
 
 
 # Удаление рейтингов с некорректными ссылками на user_id, anime_id
@@ -87,26 +86,90 @@ lf_rates = pl.scan_parquet(TEMPORARY_RATES_PATH)
 print("Duplicates deleted\n")
 
 
-# Temporal split
-def temporal_split(lf: pl.LazyFrame, val_share: float):
-    lf = lf.with_columns(
-        pl.col("created_at").str.to_datetime(time_zone="Europe/Moscow").alias("created_at"),
+# Functions helpful in feature engineering ---------------------------------------------------------------
+def min_max_normalize(x: pl.Expr) -> pl.Expr:
+    x_max = x.max()
+    x_min = x.min()
+    return (x - x_min) / (x_max - x_min)
+
+
+def parse_multi_features(col: pl.Expr) -> pl.Expr:
+    return (col.cast(pl.Utf8).fill_null("unknown").str.split(", ")
+            .list.eval(pl.element().str.strip_chars())
     )
-    T = lf.select(
-        pl.col("created_at").quantile(1 - val_share, interpolation="nearest")
-    ).collect(engine="streaming").item()
-
-    train = lf.filter(pl.col("created_at") <  T)
-    val   = lf.filter(pl.col("created_at") >= T)
-    del T
-    gc.collect()
-    return train, val
 
 
-train_rates, val_rates = temporal_split(lf_rates, 1 - TRAIN_SHARE)
-print("Split data temporally\n")
-del lf_rates
-gc.collect()
+# Preparing features --------------------------------------------------------------------------------------
+
+
+lf_rates = lf_rates.with_columns(
+        pl.col("created_at").dt.truncate("1w").alias("interaction_week").sort()
+)
+
+# Static item features:
+# Normalize score
+# Bin episodes
+# aired_on -> year (binning), season
+# Genres, Studios multi-hot encoding
+# Rating, Kind one-hot encoding
+
+# Заметки на полях: доступа к реальным данным нет, но некоторые признаки должны быть в идеале также накопительными
+# (например, average score предмета менялся в течение времени, но мы взяли лишь его снапшот из апреля 2026)
+lf_anime = lf_anime.select(
+    pl.col("id"), # id
+    pl.col("kind"),     # kind, one-hot
+    min_max_normalize(pl.col("score")),     # score normalized
+    pl.when(pl.col("episodes").is_null() | pl.col("episodes") == 0)
+    .then(pl.lit("unknown"))
+    .otherwise(
+        pl.col("episodes").cast(pl.Float64)
+        .cut(
+            breaks=[1.5, 9.5, 15.5, 22.5, 29.5, 49.5],
+            labels=["1", "2-9", "10-15", "16-22", "23-29", "30-50", "51+"])
+        .struct.field("category").cast(pl.Utf8)
+    ),          # episodes binned
+
+    # сезон аниме по месяцу релиза: (month-1)//3 -> 0..3
+    pl.col("aired_on"),  # для item_age на событиях
+    ((pl.col("aired_on").str.to_datetime().dt.month() - 1) // 3)
+    .replace_strict({0: "winter", 1: "spring", 2: "summer", 3: "fall"}, default="unknown")
+    .alias("season"),   # season
+    pl.col("aired_on").str.to_datetime().dt.year().cast(pl.Float64)
+    .cut(
+        breaks=[1990.5, 2000.5, 2005.5, 2010.5, 2015.5, 2020.5],
+        labels=["1970-1990", "1991-2000", "2000-2005", "2006-2010", "2011-2015", "2015-2020", "2020+"])
+    .struct.field("category").cast(pl.Utf8),    # year, binned
+
+    pl.col("rating"),   # rating, one-hot
+    parse_multi_features(pl.col("genres")),
+    parse_multi_features(pl.col("studios")),
+    pl.col("anime_rates_count").alias("popularity_count")
+)
+
+
+# Expanding and preparing user features
+# Total history len
+# Their latest history statistics:
+# level of activity last month in respect to average level of activity
+# level of activity last month compared to user average level of activity last month
+# Most active day of the week based on avg_time_watching
+# Нишевость - the average rarity of watched items globally/lately
+# Testing hypothesis for uniform distribution for watched genres (Насколько пользователь универсален)
+# доли жанров в истории пользователя (multi-hot encoding)
+# most popular rating
+
+
+# Expanding and preparing interactions (context) features
+# created_at -> month, time_of_day (cyclic encoding), weekday
+#----------------------------------------------------------------------------------------------------------
+
+
+# Making a time split
+T_split = lf_rates.select(
+    pl.col("created_at").quantile(TRAIN_SHARE, interpolation="nearest")
+).collect(engine="streaming").item()
+
+
 # TEMPORARY CHECKPOINT (second stage)
 train_rates.sink_parquet(TEMPORARY_TRAIN_PATH, engine="streaming")
 val_rates.sink_parquet(TEMPORARY_VAL_PATH, engine="streaming")

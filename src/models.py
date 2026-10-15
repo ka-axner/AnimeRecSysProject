@@ -2,10 +2,14 @@ import pickle
 from pathlib import Path
 
 import pandas as pd
+import torch
 from implicit.als import AlternatingLeastSquares
 from tqdm import tqdm
 from scipy.sparse import csr_matrix
 import numpy as np
+
+import torch.nn as nn
+import torch.nn.functional as F
 
 # BASELINE POPULARITY
 class BaselinePopularityModel:
@@ -45,6 +49,7 @@ class BaselinePopularityModel:
         return predictions
 
 
+# ALS model
 class ALS:
     def __init__(self):
         self.model = AlternatingLeastSquares(
@@ -137,3 +142,27 @@ class ALS:
                 rows[u][0, i] = 1.0
 
         return predictions
+
+
+# FM with features model
+class FM(nn.Module):
+    def __init__(self, n_features: int, embedding_dim: int):
+        super().__init__()
+        self.w0 = nn.Parameter(torch.zeros(1))
+        self.linear = nn.Embedding(n_features, 1)
+        self.emb = nn.Embedding(n_features, embedding_dim)
+
+        # Weight initializing
+        nn.init.normal_(self.linear.weight, std=0.01)
+        nn.init.normal_(self.emb.weight, std=0.01)
+
+
+    def forward(self, x):
+        v = self.emb(x)
+        w = self.linear(x).squeeze(-1)
+
+        square_of_sum = v.sum(dim=1).pow(2)
+        sum_of_square = v.pow(2).sum(dim=1)
+        second_order  = 0.5 * (square_of_sum - sum_of_square).sum(dim=1)
+
+        return self.w0 + w.sum(dim=1) + second_order
