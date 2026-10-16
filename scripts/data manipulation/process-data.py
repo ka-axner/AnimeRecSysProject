@@ -7,6 +7,7 @@ import polars as pl
 TRAIN_SHARE = 0.9
 MIN_RATES_PER_USER = 5
 MIN_RATES_PER_ANIME = 40
+MIN_ANIME_PER_STUDIO = 10
 ALLOWED_STATUSES = ["completed", "watching"]
 FEATURE_UPDATE_CADENCE = "1w"
 AVG_ANIME_SCORE = 7.663 # Без учета нулей, взято из analysis.ipynb, LATER: REPLACE WITH ONLINE AVG COUNTING HERE
@@ -86,6 +87,11 @@ lf_rates = pl.scan_parquet(TEMPORARY_RATES_PATH)
 print("Duplicates deleted\n")
 
 
+# Making a time split
+T_split = lf_rates.select(
+    pl.col("created_at").quantile(TRAIN_SHARE, interpolation="nearest")
+).collect(engine="streaming").item()
+
 # Functions helpful in feature engineering ---------------------------------------------------------------
 def min_max_normalize(x: pl.Expr) -> pl.Expr:
     x_max = x.max()
@@ -99,27 +105,88 @@ def parse_multi_features(col: pl.Expr) -> pl.Expr:
     )
 
 
+def fit_vocab(s: pl.Series, extra=()):
+    keys = (s.value_counts()
+            .sort("count", descending=True)
+            .get_column(s.name)
+            .to_list())
+    return {k: i for i, k in enumerate([*extra, *keys])}
+
+
+def fit_scalar_vocab(df, col, min_count=None, extra=()):
+    vc = (df.group_by(col).agg(pl.len().alias("n"))
+            .filter(pl.col("n") >= (min_count or 1))
+            .sort("n", descending=True))
+    return {k: i for i, k in enumerate([*extra, *vc.get_column(col).to_list()])}
+
+
+
+# TODO Обрабатываем выбросы в активности пользователей для фильтрации "вбросов" items в списки пользователей ---
+
+
+# ---------------------------------------------------------------------------------------------------------
+
+
 # Preparing features --------------------------------------------------------------------------------------
-
-
-lf_rates = lf_rates.with_columns(
-        pl.col("created_at").dt.truncate("1w").alias("interaction_week").sort()
-)
-
-# Static item features:
+# Item features:
 # Normalize score
 # Bin episodes
 # aired_on -> year (binning), season
 # Genres, Studios multi-hot encoding
 # Rating, Kind one-hot encoding
 
+# User features
+# Total history len
+# Their latest history statistics:
+# level of activity last month in respect to average level of activity
+# level of activity last month compared to user average level of activity last month
+# Most active day of the week based on avg_time_watching
+# Нишевость - the average rarity of watched items globally/lately
+# Entropy of distribution for watched genres (Насколько пользователь универсален)
+# доли жанров в истории пользователя (multi-hot encoding)
+# most popular rating
+
+# Context features
+# created_at -> month
+
+# Удаление лишних типов контента (kind) (реклама и промо-ролики)
+lf_anime = lf_anime.filter(
+    (pl.col("kind") != "pv") &
+    (pl.col("kind") != "cm")
+)
+
+# Обработка пропусков rating
+lf_anime = lf_anime.with_columns(
+    pl.when((pl.col("rating").is_null()) | (pl.col("rating") == "none")).then(pl.lit("unknown")).otherwise(pl.col("rating"))
+)
+
+
+# Получение статичных контекстных фич (время) и разделение на недели для накопительных фичей
+lf_rates = (
+    lf_rates
+    .with_columns(pl.col("created_at").str.to_datetime(time_zone="Europe/Moscow"))
+    .drop_nulls("created_at")
+    .with_columns(
+        pl.col("created_at").dt.truncate(FEATURE_UPDATE_CADENCE).alias("week"),
+        pl.col("created_at").dt.month().alias("month").sub(1),
+        pl.col("created_at").dt.weekday().alias("dow").sub(1),
+    )
+    .drop("created_at").sort("week")
+)
+
+
 # Заметки на полях: доступа к реальным данным нет, но некоторые признаки должны быть в идеале также накопительными
 # (например, average score предмета менялся в течение времени, но мы взяли лишь его снапшот из апреля 2026)
+
 lf_anime = lf_anime.select(
     pl.col("id"), # id
     pl.col("kind"),     # kind, one-hot
-    min_max_normalize(pl.col("score")),     # score normalized
-    pl.when(pl.col("episodes").is_null() | pl.col("episodes") == 0)
+    pl.when(
+        (pl.col("score").is_null()) | (pl.col("score") == 0)
+    ).then(AVG_ANIME_SCORE).otherwise(min_max_normalize(pl.col("score"))).alias("community_score"),     # score normalized
+    pl.when(
+        (pl.col("episodes").is_null()) | (pl.col("episodes") == 0)
+    )
     .then(pl.lit("unknown"))
     .otherwise(
         pl.col("episodes").cast(pl.Float64)
@@ -127,7 +194,8 @@ lf_anime = lf_anime.select(
             breaks=[1.5, 9.5, 15.5, 22.5, 29.5, 49.5],
             labels=["1", "2-9", "10-15", "16-22", "23-29", "30-50", "51+"])
         .struct.field("category").cast(pl.Utf8)
-    ),          # episodes binned
+    ).alias("episodes_binned"),          # episodes binned
+    pl.col("episodes"), # episodes unchanged, for watchtime calculation in user features later
 
     # сезон аниме по месяцу релиза: (month-1)//3 -> 0..3
     pl.col("aired_on"),  # для item_age на событиях
@@ -137,37 +205,112 @@ lf_anime = lf_anime.select(
     pl.col("aired_on").str.to_datetime().dt.year().cast(pl.Float64)
     .cut(
         breaks=[1990.5, 2000.5, 2005.5, 2010.5, 2015.5, 2020.5],
-        labels=["1970-1990", "1991-2000", "2000-2005", "2006-2010", "2011-2015", "2015-2020", "2020+"])
-    .struct.field("category").cast(pl.Utf8),    # year, binned
+        labels=["1970-1990", "1991-2000", "2001-2005", "2006-2010", "2011-2015", "2015-2020", "2020+"])
+    .struct.field("category").cast(pl.Utf8).alias("year_binned"),    # year, binned
 
     pl.col("rating"),   # rating, one-hot
     parse_multi_features(pl.col("genres")),
     parse_multi_features(pl.col("studios")),
-    pl.col("anime_rates_count").alias("popularity_count")
+)
+
+lf_rates = lf_rates.join(lf_anime, left_on="anime_id", right_on="id", how="left")
+
+# Preparing vocabularies
+train_rates = lf_rates.filter(pl.col("week") < T_split)
+
+user_vocab   = fit_vocab(train_rates.select(pl.col("user_id")).collect().get_column("user_id"),   extra=("<UNK>",))     # индекс 0 = UNK
+item_vocab   = fit_vocab(train_rates.select(pl.col("anime_id")).collect().get_column("anime_id"),   extra=("<UNK>",))
+genre_vocab  = fit_scalar_vocab(train_rates.explode("genres"), "genres", extra=("<UNK>",))
+studio_vocab = fit_scalar_vocab(train_rates.explode("studios"), "studios", min_count=MIN_ANIME_PER_STUDIO,
+                                extra=("<UNK>", "<OTHER>"))     # 1 = OTHER (хвост)
+
+# Фиксированные словари
+
+
+KIND_VOCAB   = {"<UNK>": 0, "tv_special": 1, "ona": 2, "tv": 3, "movie": 4, "ova": 5, "special": 6}
+RATING_VOCAB = {"<UNK>": 0, "pg": 1, "r": 2, "pg_13": 3, "g": 4, "r_plus": 5}
+SEASON_VOCAB = {"<UNK>": 0, "winter": 1, "spring": 2, "summer": 3, "fall": 4}
+#"1", "2-9", "10-15", "16-22", "23-29", "30-50", "51+"
+EP_VOCAB     = {"<UNK>": 0, "1": 1, "2-9": 2, "10-15": 3, "16-22": 4, "23-29": 5, "30-50": 6, "51+": 7}
+#"1970-1990", "1991-2000", "2001-2005", "2006-2010", "2011-2015", "2015-2020", "2020+"
+YEAR_VOCAB   = {"<UNK>": 0, "1970-1990": 1, "1991-2000": 2, "2001-2005": 3, "2006-2010": 4, "2011-2015": 5, "2015-2020": 6, "2020+": 7}
+#MONTH_VOCAB = {"january": 0, "february": 1, "march": 2, "april": 3, "may": 4, "june": 5, "july": 6, "august": 7, "september": 8, "october": 9, "november": 10, "december": 11, "<UNK>": 12}
+#HLEN_VOCAB   = {"none": 0, "1": 1, "2-5": 2, "6-20": 3, "21-100": 4, "100+": 5}
+#REC_VOCAB    = {"unknown": 0, "<1w": 1, "1-4w": 2, "1-3m": 3, "3-12m": 4, "1y+": 5}
+
+def cat_idx(col, vocab):   # строка -> индекс, неизвестное -> 0 (UNK)
+    return pl.col(col).replace_strict(vocab, default=0, return_dtype=pl.Int32)
+
+item_genre_map = lf_anime.select("id", "genres").with_columns(
+    pl.col("genres").map_elements(lambda gs: [genre_vocab.get(g, 0) for g in gs],
+                                  return_dtype=pl.List(pl.Int32)).alias("genre_idx")
+).select("id", "genre_idx")
+item_studio_map = lf_anime.select("id", "studios").with_columns(
+    pl.col("studios").map_elements(lambda gs: [studio_vocab.get(g, studio_vocab["<OTHER>"]) for g in gs],
+                                  return_dtype=pl.List(pl.Int32)).alias("studio_idx")
+).select("id", "studio_idx")
+
+lf_rates = (
+    lf_rates.join(item_genre_map, left_on="anime_id", right_on="id", how="left").join(item_studio_map, left_on="anime_id", right_on="id", how="left")
+      .with_columns(
+          cat_idx("studio", studio_vocab).alias("studio_idx"),
+          cat_idx("kind",   KIND_VOCAB).alias("kind_idx"),
+          cat_idx("rating", RATING_VOCAB).alias("rating_idx"),
+          cat_idx("season", SEASON_VOCAB).alias("season_idx"),
+          cat_idx("episodes_binned", EP_VOCAB).alias("ep_bin_idx"),
+          cat_idx("year_binned", YEAR_VOCAB).alias("year_idx"),
+          cat_idx("user_id", user_vocab).alias("user_idx"),
+          cat_idx("anime_id", item_vocab).alias("anime_idx"),
+      )
 )
 
 
-# Expanding and preparing user features
-# Total history len
+# Imitating daily snapshots and adding time-sensitive user and context features
+
+# User накопительные фичи
 # Their latest history statistics:
-# level of activity last month in respect to average level of activity
-# level of activity last month compared to user average level of activity last month
-# Most active day of the week based on avg_time_watching
-# Нишевость - the average rarity of watched items globally/lately
-# Testing hypothesis for uniform distribution for watched genres (Насколько пользователь универсален)
-# доли жанров в истории пользователя (multi-hot encoding)
-# most popular rating
+# level of activity last week in respect to average level of activity
+# level of activity last week compared to user average level of activity last week
 
+# Нишевость - the average rarity of watched items globally/lately (logarithm of (total interactions / this item interactions)). Need to account for low values when the item is cold
+# Entropy of distribution for watched genres (Насколько пользователь универсален)
 
-# Expanding and preparing interactions (context) features
-# created_at -> month, time_of_day (cyclic encoding), weekday
+# доли жанров в истории пользователя (multi-hot encoding, genre[n] = 1 * share)
+# Считаем watch_time и активность юзера. Если активность выше физической возможной (16 * 7 часов в неделю), ставим month = 13 (UNK) в фичах указанных событий?
+u_week = (
+    lf_rates.group_by_dynamic("week", every=FEATURE_UPDATE_CADENCE, group_by="user_idx",
+                              closed="left", label="left")
+      .agg(
+          pl.len().alias("n"),
+          pl.col("watch_min").sum().alias("wmin"),
+          pl.col("item_idf").sum().alias("idf_sum"),
+      )
+      .sort("user_idx", "week")
+      .with_columns(
+          pl.col("n").cum_sum().over("user_idx").alias("hist_len"),
+          pl.col("wmin").cum_sum().over("user_idx").alias("wmin_cum"),
+          pl.col("idf_sum").cum_sum().over("user_idx").alias("idf_cum"),
+          (pl.col("idf_sum").cum_sum() - pl.col("idf_sum").cum_sum().shift(1).fill_null(0))
+            .over("user_idx").alias("idf_recent"),
+          (pl.col("n").cum_sum() - pl.col("n").cum_sum().shift(1).fill_null(0))
+            .over("user_idx").alias("n_recent"),
+          pl.int_range(pl.len()).over("user_idx").alias("week_no"),   # 0,1,2... внутри юзера
+      )
+      .with_columns(
+          # средняя активность за прошлые недели, БЕЗ текущей: (cum − текущая) / номер недели
+          pl.when(pl.col("week_no") > 0)
+            .then((pl.col("wmin_cum") - pl.col("wmin")) / pl.col("week_no"))
+            .otherwise(None).alias("mean_wmin_prev"),
+      )
+      .with_columns(
+          # уровень активности: лог-отношение, 0 = «как обычно» (ваш пункт про activity)
+          pl.when(pl.col("mean_wmin_prev") > 0)
+            .then((pl.col("wmin") / pl.col("mean_wmin_prev")).log())
+            .otherwise(None).alias("activity_log_ratio"),
+      )
+)
+
 #----------------------------------------------------------------------------------------------------------
-
-
-# Making a time split
-T_split = lf_rates.select(
-    pl.col("created_at").quantile(TRAIN_SHARE, interpolation="nearest")
-).collect(engine="streaming").item()
 
 
 # TEMPORARY CHECKPOINT (second stage)
@@ -212,8 +355,8 @@ val_rates = val_rates.join(
 
 
 # Dropping status
-train_rates.drop("status")
-val_rates.drop("status")
+train_rates = train_rates.drop("status")
+val_rates = val_rates.drop("status")
 
 
 # Adding popularity distribution to anime table
