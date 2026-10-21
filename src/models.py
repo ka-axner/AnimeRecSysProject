@@ -1,40 +1,41 @@
+import os
 import pickle
 from pathlib import Path
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
 
 import pandas as pd
 import torch
 from implicit.als import AlternatingLeastSquares
+from implicit.cpu.als import calculate_loss
 from tqdm import tqdm
 from scipy.sparse import csr_matrix
 import numpy as np
 
 import torch.nn as nn
 import torch.nn.functional as F
-
 # BASELINE POPULARITY
 class BaselinePopularityModel:
-
-    def __init__(self, rates_df: pd.DataFrame, anime_df: pd.DataFrame):
-        self.rates_df = rates_df
-        self.anime_df = anime_df
+    def __init__(self, train_df: pd.DataFrame, val_df: pd.DataFrame):
+        self.train_df = train_df
+        self.val_df = val_df
         # Популярность считается один раз при создании модели
         self.popular_ids = (
-            rates_df.groupby("anime_id")["score"]
-            .count()
+            train_df.groupby("anime_id")
+            .size()
             .sort_values(ascending=False)
             .index.tolist()
         )
-        self.popular_ids = anime_df.filter(items=["anime_id", "anime_rates_count"]).index.tolist()
 
-    def predict_batch(self, rates_df: pd.DataFrame, k: int) -> list[list]:
+
+    def predict_batch(self, val_df: pd.DataFrame, k: int) -> list[list]:
         predictions = []
         prev_user = None
         watched: set = set()
 
 
         for uid, anime_id in tqdm(
-            zip(rates_df["user_id"], rates_df["anime_id"]),
-            total=len(rates_df),
+            zip(val_df["user_id"], val_df["anime_id"]),
+            total=len(val_df),
             desc="Predicting",
         ):
             if uid != prev_user:  # новый пользователь — сбрасываем историю
@@ -52,12 +53,14 @@ class BaselinePopularityModel:
 # ALS model
 class ALS:
     def __init__(self, factors, regularization, alpha):
+        self.regularization = regularization
+        self.alpha = alpha
         self.model = AlternatingLeastSquares(
             factors=factors,
             regularization=regularization,
             alpha=alpha,
             iterations=20,
-            num_threads=0,
+            num_threads=3,
             calculate_training_loss=True,
         )
         self.u_map = None
@@ -65,6 +68,32 @@ class ALS:
         self.u_vocab = None
         self.i_vocab = None
         self.user_item_matrix = None
+        self.user_item_matrix_val = None
+
+    def _to_matrix(self, df: pd.DataFrame) -> csr_matrix:
+        m = csr_matrix(
+            (np.ones(len(df), np.float32),
+             (df["u"].astype(np.int32), df["i"].astype(np.int32))),
+            shape=(len(self.u_vocab), len(self.i_vocab)),
+        )
+        m.indices = m.indices.astype(np.int32)
+        m.indptr = m.indptr.astype(np.int32)
+        return m
+
+
+    def compute_loss(self, matrix: csr_matrix) -> float:
+        Cui = matrix.tocsr().astype(np.float32)
+        Cui.indices = Cui.indices.astype(np.int32)
+        Cui.indptr = Cui.indptr.astype(np.int32)
+        if self.alpha != 1.0:
+            Cui = self.alpha * Cui  # ровно как в fit()
+        return float(calculate_loss(
+            Cui,
+            self.model.user_factors,
+            self.model.item_factors,
+            self.regularization,
+            num_threads=self.model.num_threads,
+        ))
 
 
     def fit(self, train: pd.DataFrame, val: pd.DataFrame):
@@ -79,12 +108,15 @@ class ALS:
         val["u"] = val["user_id"].map(self.u_map)
         val["i"] = val["anime_id"].map(self.i_map)
 
-        matrix = csr_matrix(
-            (np.ones(len(train), np.float32), (train["u"], train["i"])),
-            shape=(len(self.u_vocab), len(self.i_vocab)),
-        )
-        self.user_item_matrix = matrix
-        self.model.fit(matrix)
+        train_matrix = self._to_matrix(train.assign(u=train["u"], i=train["i"]))
+        self.user_item_matrix = train_matrix
+
+        val = val.dropna(subset=["u", "i"])
+        val_matrix = self._to_matrix(val)
+        self.user_item_matrix_val = val_matrix
+
+        self.model.fit(train_matrix)
+        return train_matrix, val_matrix
 
 
     def save(self, path):
@@ -92,7 +124,8 @@ class ALS:
         path.mkdir(parents=True, exist_ok=True)
         self.model.save(str(path / "als.npz"))
         with open(path / "metadata.pkl", "wb") as f:
-            pickle.dump({"u_map": self.u_map, "i_map": self.i_map, "u_vocab": self.u_vocab, "i_vocab": self.i_vocab, "user_item_matrix": self.user_item_matrix}, f)
+            pickle.dump({"u_map": self.u_map, "i_map": self.i_map, "u_vocab": self.u_vocab, "i_vocab": self.i_vocab,
+                         "user_item_matrix": self.user_item_matrix, "user_item_matrix_val": self.user_item_matrix_val}, f)
 
 
     def load(self, path):
