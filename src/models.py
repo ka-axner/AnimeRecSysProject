@@ -51,13 +51,13 @@ class BaselinePopularityModel:
 
 # ALS model
 class ALS:
-    def __init__(self):
+    def __init__(self, factors, regularization, alpha):
         self.model = AlternatingLeastSquares(
-            factors=64,
-            regularization=0.05,
-            alpha=40,
+            factors=factors,
+            regularization=regularization,
+            alpha=alpha,
             iterations=20,
-            num_threads=4,
+            num_threads=0,
             calculate_training_loss=True,
         )
         self.u_map = None
