@@ -1,11 +1,12 @@
 import os
 import pickle
 from pathlib import Path
-os.environ["OPENBLAS_NUM_THREADS"] = "1"
+#os.environ["OPENBLAS_NUM_THREADS"] = "1"
 
 import pandas as pd
 import torch
 from implicit.als import AlternatingLeastSquares
+from implicit.nearest_neighbours import BM25Recommender
 from implicit.cpu.als import calculate_loss
 from tqdm import tqdm
 from scipy.sparse import csr_matrix
@@ -25,6 +26,8 @@ class BaselinePopularityModel:
             .sort_values(ascending=False)
             .index.tolist()
         )
+        self.known_user_ids = pd.Index(train_df["user_id"].unique())
+        self.known_item_ids = pd.Index(self.popular_ids)
 
 
     def predict_batch(self, val_df: pd.DataFrame, k: int) -> list[list]:
@@ -59,14 +62,16 @@ class ALS:
             factors=factors,
             regularization=regularization,
             alpha=alpha,
-            iterations=20,
-            num_threads=3,
+            iterations=30,
+            num_threads=4,
             calculate_training_loss=True,
         )
         self.u_map = None
         self.i_map = None
         self.u_vocab = None
         self.i_vocab = None
+        self.known_user_ids = None
+        self.known_item_ids = None
         self.user_item_matrix = None
         self.user_item_matrix_val = None
 
@@ -104,6 +109,8 @@ class ALS:
         self.i_vocab = np.asarray(i_vocab)  # внутренний -> anime_id
         self.u_map = pd.Series(np.arange(len(u_vocab)), index=u_vocab)  # исходный -> внутренний
         self.i_map = pd.Series(np.arange(len(i_vocab)), index=i_vocab)
+        self.known_user_ids = self.u_map.index
+        self.known_item_ids = self.i_vocab
 
         val["u"] = val["user_id"].map(self.u_map)
         val["i"] = val["anime_id"].map(self.i_map)
@@ -138,6 +145,9 @@ class ALS:
             self.u_vocab = metadata["u_vocab"]
             self.i_vocab = metadata["i_vocab"]
             self.user_item_matrix = metadata["user_item_matrix"]
+            self.user_item_matrix_val = metadata["user_item_matrix_val"]
+        self.known_user_ids = self.u_map.index
+        self.known_item_ids = self.i_vocab
 
 
     def predict(self, id: int, k: int) -> list[int]:
@@ -147,6 +157,7 @@ class ALS:
         user_id = self.u_map[id]
         ids, scores = self.model.recommend(user_id, self.user_item_matrix[user_id], N=k)
         return [self.i_vocab[i] for i in ids]  # внутренние индексы -> anime_id
+
 
     def predict_batch(self, rates_df: pd.DataFrame, k: int) -> list[list]:
         rows = {}
@@ -173,29 +184,167 @@ class ALS:
             if anime_id in self.i_map.index:
                 i = int(self.i_map.at[anime_id])
                 rows[u][0, i] = 1.0
-
         return predictions
 
 
-# FM with features model
-class FM(nn.Module):
-    def __init__(self, n_features: int, embedding_dim: int):
-        super().__init__()
-        self.w0 = nn.Parameter(torch.zeros(1))
-        self.linear = nn.Embedding(n_features, 1)
-        self.emb = nn.Embedding(n_features, embedding_dim)
+# BM25Recommender
+class BM25:
+    def __init__(self, K1=1.2, B=0.75):
+        self.K1, self.B = K1, B
+        self.model = BM25Recommender(K1=K1, B=B)
+        self.u_map = self.i_map = self.u_vocab = self.i_vocab = None
+        self.user_item_matrix = self.user_item_matrix_val = None
+        self.known_user_ids = None
+        self.known_item_ids = None
 
-        # Weight initializing
-        nn.init.normal_(self.linear.weight, std=0.01)
-        nn.init.normal_(self.emb.weight, std=0.01)
+    def fit(self, train: pd.DataFrame, val: pd.DataFrame):
+        # Vocab строим ТОЛЬКО по train
+        train["u"], u_vocab = pd.factorize(train["user_id"])
+        train["i"], i_vocab = pd.factorize(train["anime_id"])
+        self.u_vocab = np.asarray(u_vocab)
+        self.i_vocab = np.asarray(i_vocab)
+        self.u_map = pd.Series(np.arange(len(u_vocab)), index=u_vocab)
+        self.i_map = pd.Series(np.arange(len(i_vocab)), index=i_vocab)
+        self.known_user_ids = self.u_map.index
+        self.known_item_ids = self.i_vocab
+
+        # val мапим в пространство train (ровно как в ALS.fit)
+        val["u"] = val["user_id"].map(self.u_map)
+        val["i"] = val["anime_id"].map(self.i_map)
+        val = val.dropna(subset=["u", "i"])  # cold-юзеры/айтемы не влезают в матрицу
+
+        m = csr_matrix(
+            (np.ones(len(train), np.float32),
+             (train["u"].astype(np.int32), train["i"].astype(np.int32))),
+            shape=(len(self.u_vocab), len(self.i_vocab)),
+        )
+        self.user_item_matrix = m
+
+        m_val = csr_matrix(
+            (np.ones(len(val), np.float32),
+             (val["u"].astype(np.int32), val["i"].astype(np.int32))),
+            shape=(len(self.u_vocab), len(self.i_vocab)),
+        )
+        self.user_item_matrix_val = m_val
+
+        self.model.fit(m)
+        return self.user_item_matrix, self.user_item_matrix_val
 
 
-    def forward(self, x):
-        v = self.emb(x)
-        w = self.linear(x).squeeze(-1)
+    def predict_batch(self, rates_df: pd.DataFrame, k: int) -> list[list]:
+        cache, predictions = {}, []
+        for uid in rates_df["user_id"]:
+            if uid not in self.u_map.index:
+                predictions.append([-1] * k)
+                continue
+            u = int(self.u_map.at[uid])
+            if u not in cache:
+                ids, _ = self.model.recommend(
+                    u, self.user_item_matrix[u], N=k,
+                    filter_already_liked_items=True,
+                )
+                cache[u] = [self.i_vocab[i] for i in ids]
+            predictions.append(cache[u])
+        return predictions
 
-        square_of_sum = v.sum(dim=1).pow(2)
-        sum_of_square = v.pow(2).sum(dim=1)
-        second_order  = 0.5 * (square_of_sum - sum_of_square).sum(dim=1)
 
-        return self.w0 + w.sum(dim=1) + second_order
+    def predict(self, user_id: int, k: int):
+        ids, scores = self.model.recommend(
+            userid=user_id,
+            user_items=self.user_item_matrix[user_id],  # Текущая история пользователя
+            N=50,  # Сколько кандидатов вернуть
+            filter_already_liked_items=True  # Исключить товары из обучения
+        )
+        return ids, scores
+
+
+    def save(self, path):
+        path = Path(path)
+        path.mkdir(parents=True, exist_ok=True)
+        self.model.save(str(path / "bm25.npz"))
+        with open(path / "metadata.pkl", "wb") as f:
+            pickle.dump({"u_map": self.u_map, "i_map": self.i_map, "u_vocab": self.u_vocab, "i_vocab": self.i_vocab,
+                         "user_item_matrix": self.user_item_matrix, "user_item_matrix_val": self.user_item_matrix_val}, f)
+
+
+    def load(self, path):
+        path = Path(path)
+        self.model = BM25Recommender.load(path / "bm25.npz")
+        with open(path / "metadata.pkl", "rb") as f:
+            metadata = pickle.load(f)
+            self.u_map = metadata["u_map"]
+            self.i_map = metadata["i_map"]
+            self.u_vocab = metadata["u_vocab"]
+            self.i_vocab = metadata["i_vocab"]
+            self.user_item_matrix = metadata["user_item_matrix"]
+            self.user_item_matrix_val = metadata["user_item_matrix_val"]
+        self.known_user_ids = self.u_map.index
+        self.known_item_ids = self.i_vocab
+
+
+class HybridRetriever:
+    def __init__(self, models):
+        # Формат: (модель, квота), (модель, квота)
+        self.models = models
+        user_sets = [set(m.known_user_ids) for m, _ in models
+                     if getattr(m, "known_user_ids", None) is not None]
+        item_sets = [set(m.known_item_ids) for m, _ in models
+                     if getattr(m, "known_item_ids", None) is not None]
+        self.known_user_ids = set.intersection(*user_sets) if user_sets else None
+        self.known_item_ids = set.intersection(*item_sets) if item_sets else None
+
+
+    def merge_quotas(self, lists_with_quota, k_total):
+        merged, seen = [], set()
+
+        for recs, quota in lists_with_quota:
+            taken = 0
+            for item in recs:
+                if taken >= quota or len(merged) >= k_total:
+                    break
+                if item not in seen:
+                    merged.append(item)
+                    seen.add(item)
+                    taken += 1
+
+        for recs, _ in lists_with_quota:  # фаза добора
+            for item in recs:
+                if len(merged) >= k_total:
+                    return merged
+                if item not in seen:
+                    merged.append(item)
+                    seen.add(item)
+        return merged
+
+
+    def merge_round_robin(self, lists, k_total):
+        merged, seen = [], set()
+        ptrs = [0] * len(lists)
+        while len(merged) < k_total:
+            added = False
+            for i, (recs, _) in enumerate(lists):
+                p = ptrs[i]
+                while p < len(recs) and recs[p] in seen:
+                    p += 1
+                if p < len(recs) and len(merged) < k_total:
+                    merged.append(recs[p])
+                    seen.add(recs[p])
+                    ptrs[i] = p + 1
+                    added = True
+            if not added:
+                break
+        return merged
+
+
+    def predict_batch(self, rates_df: pd.DataFrame, k: int) -> list[list]:
+        # просим у каждой модели max(quota, k), чтобы хватило на фазу добора
+        child_rows = [m.predict_batch(rates_df, max(quota, k))
+                      for m, quota in self.models]
+
+        merged = []
+        for rows in zip(*child_rows):          # идём по строкам
+            lists = [(recs, quota) for recs, (_, quota) in zip(rows, self.models)]
+            merged.append(self.merge_quotas(lists, k))
+        return merged
+# LightGBM
+# Wide&Deep
