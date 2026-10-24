@@ -6,6 +6,7 @@ from pathlib import Path
 import pandas as pd
 import torch
 from implicit.als import AlternatingLeastSquares
+from implicit.bpr import BayesianPersonalizedRanking
 from implicit.nearest_neighbours import BM25Recommender
 from implicit.cpu.als import calculate_loss
 from tqdm import tqdm
@@ -17,6 +18,7 @@ import torch.nn.functional as F
 # BASELINE POPULARITY
 class BaselinePopularityModel:
     def __init__(self, train_df: pd.DataFrame, val_df: pd.DataFrame):
+        self.params = {}
         self.train_df = train_df
         self.val_df = val_df
         # Популярность считается один раз при создании модели
@@ -55,14 +57,17 @@ class BaselinePopularityModel:
 
 # ALS model
 class ALS:
-    def __init__(self, factors, regularization, alpha):
+    def __init__(self, factors, regularization, alpha, iterations):
+        self.factors = factors
         self.regularization = regularization
         self.alpha = alpha
+        self.iterations = iterations
+        self.params = {"factors": self.factors, "regularization": self.regularization, "alpha": self.alpha, "iterations": 30}
         self.model = AlternatingLeastSquares(
             factors=factors,
             regularization=regularization,
             alpha=alpha,
-            iterations=30,
+            iterations=iterations,
             num_threads=4,
             calculate_training_loss=True,
         )
@@ -133,11 +138,20 @@ class ALS:
         with open(path / "metadata.pkl", "wb") as f:
             pickle.dump({"u_map": self.u_map, "i_map": self.i_map, "u_vocab": self.u_vocab, "i_vocab": self.i_vocab,
                          "user_item_matrix": self.user_item_matrix, "user_item_matrix_val": self.user_item_matrix_val}, f)
+        with open(path / "params.pkl", "wb") as f:
+            pickle.dump({"factors": self.factors, "regularization": self.regularization, "alpha": self.alpha, "iterations": self.iterations}, f)
 
 
     def load(self, path):
         path = Path(path)
         self.model = AlternatingLeastSquares().load(path / "als.npz")
+        with open(path / "params.pkl", "rb") as f:
+            params = pickle.load(f)
+            self.factors = params["factors"]
+            self.regularization = params["regularization"]
+            self.alpha = params["alpha"]
+            self.iterations = params["iterations"]
+            self.params = params
         with open(path / "metadata.pkl", "rb") as f:
             metadata = pickle.load(f)
             self.u_map = metadata["u_map"]
@@ -149,11 +163,12 @@ class ALS:
         self.known_user_ids = self.u_map.index
         self.known_item_ids = self.i_vocab
 
+        return params
 
     def predict(self, id: int, k: int) -> list[int]:
         if id not in self.u_map:
             print("user_id not found")
-            return [0]*k
+            return [-1]*k
         user_id = self.u_map[id]
         ids, scores = self.model.recommend(user_id, self.user_item_matrix[user_id], N=k)
         return [self.i_vocab[i] for i in ids]  # внутренние индексы -> anime_id
@@ -189,8 +204,10 @@ class ALS:
 
 # BM25Recommender
 class BM25:
-    def __init__(self, K1=1.2, B=0.75):
-        self.K1, self.B = K1, B
+    def __init__(self, K1, B):
+        self.K1 = K1
+        self.B = B
+        self.params = {"K1": self.K1, "B": self.B}
         self.model = BM25Recommender(K1=K1, B=B)
         self.u_map = self.i_map = self.u_vocab = self.i_vocab = None
         self.user_item_matrix = self.user_item_matrix_val = None
@@ -252,7 +269,7 @@ class BM25:
         ids, scores = self.model.recommend(
             userid=user_id,
             user_items=self.user_item_matrix[user_id],  # Текущая история пользователя
-            N=50,  # Сколько кандидатов вернуть
+            N=k,
             filter_already_liked_items=True  # Исключить товары из обучения
         )
         return ids, scores
@@ -265,11 +282,16 @@ class BM25:
         with open(path / "metadata.pkl", "wb") as f:
             pickle.dump({"u_map": self.u_map, "i_map": self.i_map, "u_vocab": self.u_vocab, "i_vocab": self.i_vocab,
                          "user_item_matrix": self.user_item_matrix, "user_item_matrix_val": self.user_item_matrix_val}, f)
+        with open(path / "params.pkl", "wb") as f:
+            pickle.dump({"K1": self.K1, "B": self.B}, f)
 
 
     def load(self, path):
         path = Path(path)
         self.model = BM25Recommender.load(path / "bm25.npz")
+        with open(path / "params.pkl", "rb") as f:
+            params = pickle.load(f)
+            self.params = params
         with open(path / "metadata.pkl", "rb") as f:
             metadata = pickle.load(f)
             self.u_map = metadata["u_map"]
@@ -281,11 +303,14 @@ class BM25:
         self.known_user_ids = self.u_map.index
         self.known_item_ids = self.i_vocab
 
+        return params
 
 class HybridRetriever:
-    def __init__(self, models):
+    def __init__(self, models, merge):
         # Формат: (модель, квота), (модель, квота)
         self.models = models
+        self.merge = merge
+
         user_sets = [set(m.known_user_ids) for m, _ in models
                      if getattr(m, "known_user_ids", None) is not None]
         item_sets = [set(m.known_item_ids) for m, _ in models
@@ -293,6 +318,16 @@ class HybridRetriever:
         self.known_user_ids = set.intersection(*user_sets) if user_sets else None
         self.known_item_ids = set.intersection(*item_sets) if item_sets else None
 
+        self.params = self._get_params()
+
+
+    def _get_params(self):
+        params = {}
+        for model in self.models:
+            for key in model[0].params:
+                params[f"{str(model.__class__.__name__)}.{str(key)}"] = model.params[key]
+        params["merge"] = self.merge
+        return params
 
     def merge_quotas(self, lists_with_quota, k_total):
         merged, seen = [], set()
@@ -344,7 +379,77 @@ class HybridRetriever:
         merged = []
         for rows in zip(*child_rows):          # идём по строкам
             lists = [(recs, quota) for recs, (_, quota) in zip(rows, self.models)]
-            merged.append(self.merge_quotas(lists, k))
+            if self.merge == "round_robin":
+                merged.append(self.merge_round_robin(lists, k))
+            elif self.merge == "quotas":
+                merged.append(self.merge_quotas(lists, k))
+            else:
+                raise ValueError(f"Unknown merge strategy: {self.merge}")  # иначе молча вернётся пустой список
         return merged
+
+
+# BPR
+class BPR:
+    def __init__(self, factors, lr, regularization):
+        self.model = BayesianPersonalizedRanking(
+            factors=factors,
+            learning_rate=lr,
+            regularization=regularization,
+            verify_negative_samples=True
+        )
+        self.user_item_matrix = None
+        self.user_item_matrix_val = None
+
+        self.u_vocab = None
+        self.i_vocab = None
+        self.u_map = None
+        self.i_map = None
+        self.known_user_ids = None
+        self.known_item_ids = None
+
+    def _to_matrix(self, df: pd.DataFrame) -> csr_matrix:
+        m = csr_matrix(
+            (np.ones(len(df), np.float32),
+             (df["u"].astype(np.int32), df["i"].astype(np.int32))),
+            shape=(len(self.u_vocab), len(self.i_vocab)),
+        )
+        m.indices = m.indices.astype(np.int32)
+        m.indptr = m.indptr.astype(np.int32)
+        return m
+
+
+    def fit(self, train: pd.DataFrame, val: pd.DataFrame):
+        # Vocab строим ТОЛЬКО по train
+        train["u"], u_vocab = pd.factorize(train["user_id"])
+        train["i"], i_vocab = pd.factorize(train["anime_id"])
+        self.u_vocab = np.asarray(u_vocab)
+        self.i_vocab = np.asarray(i_vocab)
+        self.u_map = pd.Series(np.arange(len(u_vocab)), index=u_vocab)
+        self.i_map = pd.Series(np.arange(len(i_vocab)), index=i_vocab)
+        self.known_user_ids = self.u_map.index
+        self.known_item_ids = self.i_vocab
+
+        # val мапим в пространство train (ровно как в ALS.fit)
+        val["u"] = val["user_id"].map(self.u_map)
+        val["i"] = val["anime_id"].map(self.i_map)
+        val = val.dropna(subset=["u", "i"])  # cold-юзеры/айтемы не влезают в матрицу
+
+        m = csr_matrix(
+            (np.ones(len(train), np.float32),
+             (train["u"].astype(np.int32), train["i"].astype(np.int32))),
+            shape=(len(self.u_vocab), len(self.i_vocab)),
+        )
+        self.user_item_matrix = m
+
+        m_val = csr_matrix(
+            (np.ones(len(val), np.float32),
+             (val["u"].astype(np.int32), val["i"].astype(np.int32))),
+            shape=(len(self.u_vocab), len(self.i_vocab)),
+        )
+        self.user_item_matrix_val = m_val
+
+        self.model.fit(m)
+        return self.user_item_matrix, self.user_item_matrix_val
+
 # LightGBM
 # Wide&Deep

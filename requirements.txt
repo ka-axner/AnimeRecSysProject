@@ -1,3 +1,5 @@
+gitpython
+mlflow-skinny
 matplotlib
 torch
 numpy
