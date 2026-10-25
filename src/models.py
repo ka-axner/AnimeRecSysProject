@@ -325,7 +325,7 @@ class HybridRetriever:
         params = {}
         for model in self.models:
             for key in model[0].params:
-                params[f"{str(model.__class__.__name__)}.{str(key)}"] = model.params[key]
+                params[f"{str(model.__class__.__name__)}.{str(key)}"] = model[0].params[key]
         params["merge"] = self.merge
         return params
 
@@ -391,6 +391,7 @@ class HybridRetriever:
 # BPR
 class BPR:
     def __init__(self, factors, lr, regularization):
+        self.params = {"factors": factors, "lr": lr, "regularization": regularization}
         self.model = BayesianPersonalizedRanking(
             factors=factors,
             learning_rate=lr,
@@ -451,5 +452,61 @@ class BPR:
         self.model.fit(m)
         return self.user_item_matrix, self.user_item_matrix_val
 
+    def predict_batch(self, rates_df: pd.DataFrame, k: int) -> list[list]:
+        rows = {}
+        predictions = []
+
+        for uid, anime_id in tqdm(
+                zip(rates_df["user_id"], rates_df["anime_id"]),
+                total=len(rates_df), desc="Predicting",
+        ):
+            if uid not in self.u_map.index:
+                predictions.append([0] * k)
+                continue
+
+            u = int(self.u_map.at[uid])
+
+            if u not in rows:
+                rows[u] = self.user_item_matrix[u].copy()
+
+            ids, _ = self.model.recommend(u, rows[u], N=k,
+                                          filter_already_liked_items=True)
+            predictions.append([self.i_vocab[i] for i in ids])
+
+            # Adding val history
+            if anime_id in self.i_map.index:
+                i = int(self.i_map.at[anime_id])
+                rows[u][0, i] = 1.0
+        return predictions
+
+    def save(self, path):
+        path = Path(path)
+        path.mkdir(parents=True, exist_ok=True)
+        self.model.save(str(path / "bpr.npz"))
+        with open(path / "metadata.pkl", "wb") as f:
+            pickle.dump({"u_map": self.u_map, "i_map": self.i_map, "u_vocab": self.u_vocab, "i_vocab": self.i_vocab,
+                         "user_item_matrix": self.user_item_matrix, "user_item_matrix_val": self.user_item_matrix_val}, f)
+        with open(path / "params.pkl", "wb") as f:
+            pickle.dump(self.params, f)
+
+
+    def load(self, path):
+        path = Path(path)
+        self.model = BayesianPersonalizedRanking().load(path / "bpr.npz")
+        with open(path / "params.pkl", "rb") as f:
+            params = pickle.load(f)
+            self.params = params
+        with open(path / "metadata.pkl", "rb") as f:
+            metadata = pickle.load(f)
+            self.u_map = metadata["u_map"]
+            self.i_map = metadata["i_map"]
+            self.u_vocab = metadata["u_vocab"]
+            self.i_vocab = metadata["i_vocab"]
+            self.user_item_matrix = metadata["user_item_matrix"]
+            self.user_item_matrix_val = metadata["user_item_matrix_val"]
+        self.known_user_ids = self.u_map.index
+        self.known_item_ids = self.i_vocab
+
+        return params
 # LightGBM
 # Wide&Deep

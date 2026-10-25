@@ -24,7 +24,7 @@ USER_HISTORY_FEATURES_WINDOW = 4 # Weeks
 
 NOW = str(datetime.datetime.now().date()) + "_" + str(datetime.datetime.now().hour)
 
-os.makedirs(os.path.dirname(f"../../data/processed/{NOW}/"), exist_ok=True)
+os.makedirs(os.path.dirname(f"../../data/processed old/{NOW}/"), exist_ok=True)
 os.makedirs(os.path.dirname(f"../../data/tmp/{NOW}/"), exist_ok=True)
 
 RAW_ANIME_PATH = "../../data/raw/anime_2026-09-28.parquet"
@@ -37,10 +37,10 @@ TEMPORARY_RATES_PATH = f"../../data/tmp/{NOW}/rates.parquet"
 TEMPORARY_TRAIN_PATH = f"../../data/tmp/{NOW}/train.parquet"
 TEMPORARY_VAL_PATH = f"../../data/tmp/{NOW}/val.parquet"
 
-PROCESSED_ANIME_PATH = f"../../data/processed/{NOW}/anime.parquet"
-PROCESSED_USERS_PATH = f"../../data/processed/{NOW}/users.parquet"
-PROCESSED_TRAIN_PATH = f"../../data/processed/{NOW}/train.parquet"
-PROCESSED_VAL_PATH = f"../../data/processed/{NOW}/val.parquet"
+PROCESSED_ANIME_PATH = f"../../data/processed old/{NOW}/anime.parquet"
+PROCESSED_USERS_PATH = f"../../data/processed old/{NOW}/users.parquet"
+PROCESSED_TRAIN_PATH = f"../../data/processed old/{NOW}/train.parquet"
+PROCESSED_VAL_PATH = f"../../data/processed old/{NOW}/val.parquet"
 
 lf_anime = pl.scan_parquet(RAW_ANIME_PATH)
 lf_users = pl.scan_parquet(RAW_USERS_PATH)
@@ -584,7 +584,7 @@ def write_meta():
     V, N = len(item_vocab), pc["c"].sum()
     logq = np.full(V, np.log(ALPHA / (N + ALPHA * V)), dtype=np.float32)
     logq[pc["anime_idx"].to_numpy()] = np.log((pc["c"].to_numpy() + ALPHA) / (N + ALPHA * V))
-    np.save(f"../../data/processed/{NOW}/item_logq.npy", logq)
+    np.save(f"../../data/processed old/{NOW}/item_logq.npy", logq)
 
     meta = {
         "n_features": N_FEATURES, "offsets": OFF, "blocks": dict(BLOCKS),
@@ -594,7 +594,7 @@ def write_meta():
                    "season": SEASON_VOCAB, "ep": EP_VOCAB, "year": YEAR_VOCAB,
                    "hlen": HLEN_VOCAB, "act": ACT_VOCAB},
     }
-    with open(f"../../data/processed/{NOW}/meta.json", "w", encoding="utf-8") as f:
+    with open(f"../../data/processed old/{NOW}/meta.json", "w", encoding="utf-8") as f:
         json.dump(meta, f, ensure_ascii=False, default=str)
 
 train_rates = assemble_fm_vectors(train_rates)
@@ -602,7 +602,7 @@ val_rates = assemble_fm_vectors(val_rates)
 write_meta()
 
 # Финальное сохранение
-print("Saving final processed files...")
+print("Saving final processed old files...")
 lf_anime.sink_parquet(PROCESSED_ANIME_PATH, engine="streaming")
 lf_users.sink_parquet(PROCESSED_USERS_PATH, engine="streaming")
 del lf_anime, lf_users
@@ -616,7 +616,7 @@ val_rates.sink_parquet(PROCESSED_VAL_PATH, engine="streaming")
 del val_rates
 gc.collect()
 
-print("Saved to data/processed with a current timestamp")
+print("Saved to data/processed old with a current timestamp")
 
 # Очистка временных файлов (ОБНОВЛЕННЫЙ СПИСОК)
 all_temp_files = [

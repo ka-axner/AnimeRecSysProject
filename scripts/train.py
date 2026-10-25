@@ -1,131 +1,188 @@
 import src.config as config
-import mlflow
 import itertools
 import json
 import src.models as models
 import pandas as pd
 from datetime import datetime
-from implicit.evaluation import ranking_metrics_at_k
-from src.evaluation import hit_rate_at_k, recall_at_k
-from src.utils import git_hash
+from src.evaluation import evaluate_model
+from src.utils import git_hash, flatten_k_metrics
+import mlflow
+import mlflow.data
 
 config.init_mlflow()
-TRAIN_PATH = "../data/processed/2026-10-21_1/train.parquet"
-VAL_PATH = "../data/processed/2026-10-21_1/val.parquet"
+TRAIN_PATH = "../data/processed for retrieval/2026-10-25_11/train.parquet"
+VAL_PATH = "../data/processed for retrieval/2026-10-25_11/val.parquet"
 CHECKPOINTS_PATH = "../models/"
 
 # Params
 K = 200
-ALS_PARAMS = {"factors": 64, "regularization": 0.05, "alpha": 10, "iterations": 30, "k": K}
-BM25_PARAMS = {"K1": 1.2, "B": 0.75, "k": K}
-BPR_PARAMS = {"factors": 32, "lr": 1e-3, "regularization": 1e-3, "k": K}
+ALS_PARAMS = {"factors": 64, "regularization": 0.05, "alpha": 10, "iterations": 30}
+BM25_PARAMS = {"K1": 1.2, "B": 0.75}
+BPR_PARAMS = {"factors": 32, "lr": 1e-3, "regularization": 1e-3}
 
 # Grids
-ALS_GRID = {"factors": [32, 64, 128], "regularization": [0.01, 0.025, 0.05, 0.1, 0.2], "alpha": [5, 10, 15, 20]}
+ALS_GRID = {"factors": [64, 128], "regularization": [1.0, 5.0, 10.0], "alpha": [10, 20], "iterations": [20]}
 BM25_GRID = {}
 BPR_GRID = {}
 
-def fit_als(run_name, train, val, params):
+def fit_als(run_name, train, val, params, dataset_version):
     with mlflow.start_run(run_name=run_name):
         mlflow.set_tag("type", "training")
         mlflow.log_params(params)
         mlflow.set_tag("git_hash", git_hash())
+        mlflow.log_param("dataset_version", dataset_version)
 
         # Обучаем модель с параметрами
         model = models.ALS(params["factors"], params["regularization"], params["alpha"], params["iterations"])
-        train_matrix, val_matrix = model.fit(train, val)
+        model.fit(train, val)
         # Проверяем на val
-        k = params["k"]
-        print(f"K: {k}")
-        metrics = ranking_metrics_at_k(
-            model=model.model,
-            train_user_items=train_matrix,
-            test_user_items=val_matrix,
-            K=k,
-            show_progress=True,
-            num_threads=0,
-        )
-        hit_rate = hit_rate_at_k(model.model, train_matrix, val_matrix, k)
-        recall = recall_at_k(model.model, train_matrix, val_matrix, k)
-        val_loss = model.compute_loss(val_matrix)
-        print(f"{metrics}, Hit Rate@{k}: {hit_rate}, Recall@{k}: {recall}, val loss: {val_loss}")
+        k = K
+        metrics, per_group, n = evaluate_model(model, val, [k])
+        hit_rate = metrics[k]["hit_rate"]
+        recall = metrics[k]["recall"]
+        print(f"{metrics}, Hit Rate@{k}: {hit_rate}, Recall@{k}: {recall}")
 
-        mlflow.log_metrics(metrics)
+        mlflow.log_metrics(flatten_k_metrics(metrics))
         mlflow.log_metric("hit_rate", hit_rate)
         mlflow.log_metric("recall", recall)
         # Записываем лучшую модель
-        model_dir = CHECKPOINTS_PATH + f"ALS/{datetime.now().strftime("%Y-%m-%d_%H-%M-%S")} {recall:.4f}/"
-        model.save(model_dir)
-        mlflow.log_artifact(model_dir)
+        save_path = CHECKPOINTS_PATH + f"ALS/{datetime.now().strftime("%Y-%m-%d_%H-%M-%S")} {recall:.4f}/"
+        model.save(save_path)
+        mlflow.log_artifact(save_path)
 
-def run_sweep_als(train, val):
-    grid = ALS_GRID
-    keys = list(grid)
-    with mlflow.start_run(run_name="als_sweep") as parent:
-        mlflow.log_param("grid", json.dumps(grid))
-        for values in itertools.product(*grid.values()):
+
+def run_sweep_als(run_name, train, val, dataset_version, k = K):
+    with mlflow.start_run(run_name=run_name):
+        mlflow.set_tag("type", "grid sweep")
+        mlflow.log_param("grid", json.dumps(ALS_GRID))
+        mlflow.set_tag("git_hash", git_hash())
+        mlflow.log_param("dataset_version", dataset_version)
+
+        keys = list(ALS_GRID)
+
+        best_recall = 0
+        best_model = None
+        best_params = None
+        for values in itertools.product(*ALS_GRID.values()):
             params = dict(zip(keys, values))
-            fit_als(f"als alpha={params['alpha']}", train, val, params)  # nested=True внутри
+            run_name_params = f"{run_name}/{params}"
+            with mlflow.start_run(run_name=run_name_params, nested=True):
+                print(params)
+                mlflow.log_params(params)
+                model = models.ALS(params["factors"], params["regularization"], params["alpha"], params["iterations"])
+                model.fit(train, val)
+                # Проверяем на val
+                k = K
+                metrics, per_group, n = evaluate_model(model, val, [k])
+                hit_rate = metrics[k]["hit_rate"]
+                recall = metrics[k]["recall"]
+                print(f"{metrics}, Hit Rate@{k}: {hit_rate}, Recall@{k}: {recall}")
 
-def fit_bm25recommender(run_name, train, val, params):
+                mlflow.log_metric("recall", recall)
+                mlflow.log_metric("hit_rate", hit_rate)
+
+                if recall > best_recall:
+                    best_recall = recall
+                    best_model = model
+                    best_params = params
+
+        save_path = CHECKPOINTS_PATH + f"BPR/{datetime.now().strftime("%Y-%m-%d_%H-%M-%S")} {recall:.4f}/"
+        best_model.save(save_path)
+
+        print("Best params:", best_params)
+        mlflow.log_params(best_params)
+        mlflow.log_artifact(save_path)
+
+
+def fit_bm25recommender(run_name, train, val, params, dataset_version):
     with mlflow.start_run(run_name=run_name):
         mlflow.set_tag("stage", "training")
         mlflow.log_params(params)
-        mlflow.set_tag("git_hash", git_hash)
+        mlflow.set_tag("git_hash", git_hash())
+        mlflow.log_param("dataset_version", dataset_version)
 
         model = models.BM25(params["K1"], params["B"]) # Standard parameters
-        train_matrix, val_matrix = model.fit(train, val)
+        model.fit(train, val)
+        # Проверяем на val
+        k = K
+        metrics, per_group, n = evaluate_model(model, val, [k])
+        hit_rate = metrics[k]["hit_rate"]
+        recall = metrics[k]["recall"]
+        print(f"{metrics}, Hit Rate@{k}: {hit_rate}, Recall@{k}: {recall}")
 
-        k = params["k"]
-        metrics = ranking_metrics_at_k(
-            model=model.model,
-            train_user_items=train_matrix,
-            test_user_items=val_matrix,
-            K=k,
-            show_progress=True,
-            num_threads=0,
-        )
-        hit_rate = hit_rate_at_k(model.model, train_matrix, val_matrix, k)
-        recall = recall_at_k(model.model, train_matrix, val_matrix, k)
-        print(f"{metrics}, HitRate@{k}: {hit_rate}, Recall@{k}: {recall}")
-
-        mlflow.log_metrics(metrics)
+        mlflow.log_metrics(flatten_k_metrics(metrics))
         mlflow.log_metric("hit_rate", hit_rate)
         mlflow.log_metric("recall", recall)
-        model.save(CHECKPOINTS_PATH + f"BM25/{datetime.now().strftime("%Y-%m-%d_%H-%M-%S")} {recall:.4f}/")
+        save_path = CHECKPOINTS_PATH + f"BM25/{datetime.now().strftime("%Y-%m-%d_%H-%M-%S")} {recall:.4f}/"
+        model.save(save_path)
+        mlflow.log_artifact(save_path)
 
 
-def fit_bpr(run_name, train, val, params):
+
+def fit_bpr(run_name, train, val, params, dataset_version):
     with mlflow.start_run(run_name=run_name):
         mlflow.set_tag("stage", "training")
         mlflow.log_params(params)
-        mlflow.set_tag("git_hash", git_hash)
+        mlflow.set_tag("git_hash", git_hash())
+        mlflow.log_param("dataset_version", dataset_version)
 
-        model = models.BPR(params["factors"], params["lr"] , params["regularization"])
-        train_matrix, val_matrix = model.fit(train, val)
+        model = models.BPR(params["factors"], params["lr"], params["regularization"])
+        model.fit(train, val)
+        # Проверяем на val
+        k = K
+        metrics, per_group, n = evaluate_model(model, val, [k])
+        hit_rate = metrics[k]["hit_rate"]
+        recall = metrics[k]["recall"]
+        print(f"{metrics}, Hit Rate@{k}: {hit_rate}, Recall@{k}: {recall}")
 
-        k = params["k"]
-        metrics = ranking_metrics_at_k(
-            model=model.model,
-            train_user_items=train_matrix,
-            test_user_items=val_matrix,
-            K=k,
-            show_progress=True,
-            num_threads=0,
-        )
-        hit_rate = hit_rate_at_k(model.model, train_matrix, val_matrix, k)
-        recall = recall_at_k(model.model, train_matrix, val_matrix, k)
-        print(f"{metrics}, HitRate@{k}: {hit_rate}, Recall@{k}: {recall}")
-
-        mlflow.log_metrics(metrics)
+        mlflow.log_metrics(flatten_k_metrics(metrics))
         mlflow.log_metric("hit_rate", hit_rate)
         mlflow.log_metric("recall", recall)
-        #model.save(CHECKPOINTS_PATH + f"BPR/{datetime.now().strftime("%Y-%m-%d_%H-%M-%S")} {recall:.4f}/")
+        save_path = CHECKPOINTS_PATH + f"BPR/{datetime.now().strftime("%Y-%m-%d_%H-%M-%S")} {recall:.4f}/"
+        model.save(save_path)
+        mlflow.log_artifact(save_path)
+
+
+def run_sweep_bpr(run_name, train, val, dataset_version, k = K):
+    with mlflow.start_run(run_name=run_name):
+        mlflow.set_tag("type", "grid sweep")
+        mlflow.log_param("grid", json.dumps(BPR_GRID))
+        mlflow.set_tag("git_hash", git_hash())
+        mlflow.log_param("dataset_version", dataset_version)
+        keys = list(BPR_GRID)
+
+        best_recall = 0
+        best_model = None
+        for values in itertools.product(*BPR_GRID.values()):
+            params = dict(zip(keys, values))
+            run_name_params = f"{run_name}/{params}"
+            with mlflow.start_run(run_name=run_name_params, nested=True):
+                mlflow.log_params(params)
+                model = models.BPR(params["factors"], params["lr"] , params["regularization"])
+                model.fit(train, val)
+                # Проверяем на val
+                k = K
+                metrics, per_group, n = evaluate_model(model, val, [k])
+                hit_rate = metrics[k]["hit_rate"]
+                recall = metrics[k]["recall"]
+                print(f"{metrics}, Hit Rate@{k}: {hit_rate}, Recall@{k}: {recall}")
+
+                mlflow.log_metric("recall", recall)
+                mlflow.log_metric("hit_rate", hit_rate)
+
+                if recall > best_recall:
+                    best_recall = recall
+                    best_model = model
+
+
+        save_path = CHECKPOINTS_PATH + f"BPR/{datetime.now().strftime("%Y-%m-%d_%H-%M-%S")} {recall:.4f}/"
+        best_model.save(save_path)
+        mlflow.log_artifact(save_path)
 
 
 if __name__ == "__main__":
-    train = pd.read_parquet(TRAIN_PATH, columns=["user_id", "anime_id", "is_positive"])
-    val = pd.read_parquet(VAL_PATH, columns=["user_id", "anime_id", "is_positive"])
+    train = pd.read_parquet(TRAIN_PATH, columns=["user_id", "anime_id", "is_positive", "week"])
+    val = pd.read_parquet(VAL_PATH, columns=["user_id", "anime_id", "is_positive", "week"])
 
     # Отсекаем prepared negatives
     train = train[train["is_positive"]]
@@ -133,11 +190,12 @@ if __name__ == "__main__":
 
     current_time = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     standard_mlflow_train_run_name = f"run_train_debug_{current_time}"
+    dataset_version = TRAIN_PATH.split("/")[-2].split(".")[0]
     # Grids
     # Main -----------------------------------------------------------------------------------
-    fit_als(f"als_fit_{current_time}", train, val, ALS_PARAMS)
-    fit_bm25recommender(f"bm25_fit_{current_time}", train, val, BM25_PARAMS)
-    #fit_bpr(standard_mlflow_train_run_name, train, val, BPR_PARAMS)
-
+    #fit_als(f"als_fit_{current_time}", train, val, ALS_PARAMS, dataset_version)
+    #fit_bm25recommender(f"bm25_fit_{current_time}", train, val, BM25_PARAMS, dataset_version)
+    #fit_bpr(standard_mlflow_train_run_name, train, val, BPR_PARAMS, dataset_version)
+    run_sweep_als(f"als_grid_sweep_{current_time}", train, val, dataset_version)
 
 
