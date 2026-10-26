@@ -62,7 +62,7 @@ class ALS:
         self.regularization = regularization
         self.alpha = alpha
         self.iterations = iterations
-        self.params = {"factors": self.factors, "regularization": self.regularization, "alpha": self.alpha, "iterations": 30}
+        self.params = {"factors": self.factors, "regularization": self.regularization, "alpha": self.alpha, "iterations": self.iterations}
         self.model = AlternatingLeastSquares(
             factors=factors,
             regularization=regularization,
@@ -78,7 +78,6 @@ class ALS:
         self.known_user_ids = None
         self.known_item_ids = None
         self.user_item_matrix = None
-        self.user_item_matrix_val = None
 
     def _to_matrix(self, df: pd.DataFrame) -> csr_matrix:
         m = csr_matrix(
@@ -114,21 +113,16 @@ class ALS:
         self.i_vocab = np.asarray(i_vocab)  # внутренний -> anime_id
         self.u_map = pd.Series(np.arange(len(u_vocab)), index=u_vocab)  # исходный -> внутренний
         self.i_map = pd.Series(np.arange(len(i_vocab)), index=i_vocab)
-        self.known_user_ids = self.u_map.index
-        self.known_item_ids = self.i_vocab
 
-        val["u"] = val["user_id"].map(self.u_map)
-        val["i"] = val["anime_id"].map(self.i_map)
+        if self.known_user_ids is None:
+            self.known_user_ids = self.u_vocab
+        if self.known_item_ids is None:
+            self.known_item_ids = self.i_vocab
 
         train_matrix = self._to_matrix(train.assign(u=train["u"], i=train["i"]))
         self.user_item_matrix = train_matrix
 
-        val = val.dropna(subset=["u", "i"])
-        val_matrix = self._to_matrix(val)
-        self.user_item_matrix_val = val_matrix
-
         self.model.fit(train_matrix)
-        return train_matrix, val_matrix
 
 
     def save(self, path):
@@ -137,7 +131,7 @@ class ALS:
         self.model.save(str(path / "als.npz"))
         with open(path / "metadata.pkl", "wb") as f:
             pickle.dump({"u_map": self.u_map, "i_map": self.i_map, "u_vocab": self.u_vocab, "i_vocab": self.i_vocab,
-                         "user_item_matrix": self.user_item_matrix, "user_item_matrix_val": self.user_item_matrix_val}, f)
+                         "user_item_matrix": self.user_item_matrix, "known users": self.known_user_ids, "known items": self.known_item_ids}, f)
         with open(path / "params.pkl", "wb") as f:
             pickle.dump({"factors": self.factors, "regularization": self.regularization, "alpha": self.alpha, "iterations": self.iterations}, f)
 
@@ -159,9 +153,8 @@ class ALS:
             self.u_vocab = metadata["u_vocab"]
             self.i_vocab = metadata["i_vocab"]
             self.user_item_matrix = metadata["user_item_matrix"]
-            self.user_item_matrix_val = metadata["user_item_matrix_val"]
-        self.known_user_ids = self.u_map.index
-        self.known_item_ids = self.i_vocab
+            self.known_user_ids = metadata["known users"]
+            self.known_item_ids = metadata["known items"]
 
         return params
 
@@ -210,7 +203,7 @@ class BM25:
         self.params = {"K1": self.K1, "B": self.B}
         self.model = BM25Recommender(K1=K1, B=B)
         self.u_map = self.i_map = self.u_vocab = self.i_vocab = None
-        self.user_item_matrix = self.user_item_matrix_val = None
+        self.user_item_matrix = None
         self.known_user_ids = None
         self.known_item_ids = None
 
@@ -237,31 +230,33 @@ class BM25:
         )
         self.user_item_matrix = m
 
-        m_val = csr_matrix(
-            (np.ones(len(val), np.float32),
-             (val["u"].astype(np.int32), val["i"].astype(np.int32))),
-            shape=(len(self.u_vocab), len(self.i_vocab)),
-        )
-        self.user_item_matrix_val = m_val
-
         self.model.fit(m)
-        return self.user_item_matrix, self.user_item_matrix_val
-
 
     def predict_batch(self, rates_df: pd.DataFrame, k: int) -> list[list]:
-        cache, predictions = {}, []
-        for uid in rates_df["user_id"]:
+        rows = {}
+        predictions = []
+
+        for uid, anime_id in tqdm(
+                zip(rates_df["user_id"], rates_df["anime_id"]),
+                total=len(rates_df), desc="Predicting",
+        ):
             if uid not in self.u_map.index:
-                predictions.append([-1] * k)
+                predictions.append([0] * k)
                 continue
+
             u = int(self.u_map.at[uid])
-            if u not in cache:
-                ids, _ = self.model.recommend(
-                    u, self.user_item_matrix[u], N=k,
-                    filter_already_liked_items=True,
-                )
-                cache[u] = [self.i_vocab[i] for i in ids]
-            predictions.append(cache[u])
+
+            if u not in rows:
+                rows[u] = self.user_item_matrix[u].copy()
+
+            ids, _ = self.model.recommend(u, rows[u], N=k,
+                                          filter_already_liked_items=True)
+            predictions.append([self.i_vocab[i] for i in ids])
+
+            # Adding val history — ровно как в ALS/BPR
+            if anime_id in self.i_map.index:
+                i = int(self.i_map.at[anime_id])
+                rows[u][0, i] = 1.0
         return predictions
 
 
@@ -281,7 +276,7 @@ class BM25:
         self.model.save(str(path / "bm25.npz"))
         with open(path / "metadata.pkl", "wb") as f:
             pickle.dump({"u_map": self.u_map, "i_map": self.i_map, "u_vocab": self.u_vocab, "i_vocab": self.i_vocab,
-                         "user_item_matrix": self.user_item_matrix, "user_item_matrix_val": self.user_item_matrix_val}, f)
+                         "user_item_matrix": self.user_item_matrix, "known users": self.known_user_ids, "known items": self.known_item_ids}, f)
         with open(path / "params.pkl", "wb") as f:
             pickle.dump({"K1": self.K1, "B": self.B}, f)
 
@@ -299,9 +294,8 @@ class BM25:
             self.u_vocab = metadata["u_vocab"]
             self.i_vocab = metadata["i_vocab"]
             self.user_item_matrix = metadata["user_item_matrix"]
-            self.user_item_matrix_val = metadata["user_item_matrix_val"]
-        self.known_user_ids = self.u_map.index
-        self.known_item_ids = self.i_vocab
+            self.known_user_ids = metadata["known users"]
+            self.known_item_ids = metadata["known items"]
 
         return params
 
@@ -325,7 +319,7 @@ class HybridRetriever:
         params = {}
         for model in self.models:
             for key in model[0].params:
-                params[f"{str(model.__class__.__name__)}.{str(key)}"] = model[0].params[key]
+                params[f"{str(model[0].__class__.__name__)}.{str(key)}"] = model[0].params[key]
         params["merge"] = self.merge
         return params
 
@@ -399,7 +393,6 @@ class BPR:
             verify_negative_samples=True
         )
         self.user_item_matrix = None
-        self.user_item_matrix_val = None
 
         self.u_vocab = None
         self.i_vocab = None
@@ -442,15 +435,7 @@ class BPR:
         )
         self.user_item_matrix = m
 
-        m_val = csr_matrix(
-            (np.ones(len(val), np.float32),
-             (val["u"].astype(np.int32), val["i"].astype(np.int32))),
-            shape=(len(self.u_vocab), len(self.i_vocab)),
-        )
-        self.user_item_matrix_val = m_val
-
         self.model.fit(m)
-        return self.user_item_matrix, self.user_item_matrix_val
 
     def predict_batch(self, rates_df: pd.DataFrame, k: int) -> list[list]:
         rows = {}
@@ -485,7 +470,7 @@ class BPR:
         self.model.save(str(path / "bpr.npz"))
         with open(path / "metadata.pkl", "wb") as f:
             pickle.dump({"u_map": self.u_map, "i_map": self.i_map, "u_vocab": self.u_vocab, "i_vocab": self.i_vocab,
-                         "user_item_matrix": self.user_item_matrix, "user_item_matrix_val": self.user_item_matrix_val}, f)
+                         "user_item_matrix": self.user_item_matrix, "known users": self.known_user_ids, "known items": self.known_item_ids}, f)
         with open(path / "params.pkl", "wb") as f:
             pickle.dump(self.params, f)
 
@@ -503,9 +488,8 @@ class BPR:
             self.u_vocab = metadata["u_vocab"]
             self.i_vocab = metadata["i_vocab"]
             self.user_item_matrix = metadata["user_item_matrix"]
-            self.user_item_matrix_val = metadata["user_item_matrix_val"]
-        self.known_user_ids = self.u_map.index
-        self.known_item_ids = self.i_vocab
+            self.known_user_ids = metadata["known users"]
+            self.known_item_ids = metadata["known items"]
 
         return params
 # LightGBM

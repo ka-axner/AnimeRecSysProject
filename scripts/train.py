@@ -1,10 +1,14 @@
+import math
+
+from matplotlib import pyplot as plt
+
 import src.config as config
 import itertools
 import json
 import src.models as models
 import pandas as pd
 from datetime import datetime
-from src.evaluation import evaluate_model
+from src.evaluation import evaluate_model, build_eval_filters
 from src.utils import git_hash, flatten_k_metrics
 import mlflow
 import mlflow.data
@@ -16,12 +20,13 @@ CHECKPOINTS_PATH = "../models/"
 
 # Params
 K = 200
-ALS_PARAMS = {"factors": 64, "regularization": 0.05, "alpha": 10, "iterations": 30}
+ALS_PARAMS = {'factors': 256, 'regularization': 1.0, 'alpha': 10, 'iterations': 20}
 BM25_PARAMS = {"K1": 1.2, "B": 0.75}
 BPR_PARAMS = {"factors": 32, "lr": 1e-3, "regularization": 1e-3}
 
 # Grids
-ALS_GRID = {"factors": [64, 128], "regularization": [1.0, 5.0, 10.0], "alpha": [10, 20], "iterations": [20]}
+ALS_GRID = {"factors": [256], "regularization": [1.0], "alpha": [1, 2.5, 5, 10], "iterations": [20]}
+ALS_DATASET_SHARE_GRID = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1] # Доли истории, начиная с конца, которую берем для обучения
 BM25_GRID = {}
 BPR_GRID = {}
 
@@ -86,13 +91,74 @@ def run_sweep_als(run_name, train, val, dataset_version, k = K):
                     best_model = model
                     best_params = params
 
-        save_path = CHECKPOINTS_PATH + f"BPR/{datetime.now().strftime("%Y-%m-%d_%H-%M-%S")} {recall:.4f}/"
+        save_path = CHECKPOINTS_PATH + f"ALS/{datetime.now().strftime("%Y-%m-%d_%H-%M-%S")} {recall:.4f}/"
         best_model.save(save_path)
 
         print("Best params:", best_params)
         mlflow.log_params(best_params)
         mlflow.log_artifact(save_path)
 
+def run_dataset_sweep_als(run_name, train: pd.DataFrame, val: pd.DataFrame, dataset_version, k = K):
+    with mlflow.start_run(run_name=run_name):
+        mlflow.set_tag("type", "grid sweep")
+        mlflow.log_param("grid", json.dumps(ALS_DATASET_SHARE_GRID))
+        mlflow.set_tag("git_hash", git_hash())
+        mlflow.log_param("dataset_version", dataset_version)
+
+        params = ALS_PARAMS
+        # Предвычисляем known_items,known_users для всего train-датасета
+        known_user_ids, known_item_ids = build_eval_filters(train, val)
+
+        best_recall = 0
+        best_model = None
+        best_dataset_share = None
+        recalls_table = []
+        for share in ALS_DATASET_SHARE_GRID:
+            run_name_share = f"{run_name}/dataset_share:{share}"
+            with mlflow.start_run(run_name=run_name_share, nested=True):
+                print(params)
+                mlflow.log_params(params)
+                mlflow.log_param("train share", share)
+
+                n_rows = math.ceil(len(train) * share)
+                train_slice = train.nlargest(n_rows, "week")
+
+                model = models.ALS(params["factors"], params["regularization"], params["alpha"], params["iterations"])
+                model.known_user_ids = known_user_ids
+                model.known_item_ids = known_item_ids
+                model.fit(train_slice, val)
+
+                # Проверяем на val
+                k = K
+                metrics, per_group, n = evaluate_model(model, val, [k])
+                hit_rate = metrics[k]["hit_rate"]
+                recall = metrics[k]["recall"]
+                print(f"{metrics}, Hit Rate@{k}: {hit_rate}, Recall@{k}: {recall}")
+                recalls_table.append(recall)
+
+                mlflow.log_metric("recall", recall)
+                mlflow.log_metric("hit_rate", hit_rate)
+                mlflow.log_metric("n_groups", n)
+
+                if recall > best_recall:
+                    best_recall = recall
+                    best_model = model
+                    best_dataset_share = share
+
+        save_path = CHECKPOINTS_PATH + f"ALS/{datetime.now().strftime("%Y-%m-%d_%H-%M-%S")} {best_recall:.4f}/"
+        best_model.save(save_path)
+
+        # Making a plot
+        fig, ax = plt.subplots()
+        ax.plot(ALS_DATASET_SHARE_GRID, recalls_table)
+        ax.set_title("Dataset share vs recall in ALS")
+        ax.legend()
+
+        # Logging artifacts
+        print("Best dataset_share:", best_dataset_share)
+        mlflow.log_param("best dataset share", best_dataset_share)
+        mlflow.log_artifacts(save_path)
+        mlflow.log_figure(fig, 'plots/dataset_share_vs_recall_plot.png')
 
 def fit_bm25recommender(run_name, train, val, params, dataset_version):
     with mlflow.start_run(run_name=run_name):
@@ -196,6 +262,6 @@ if __name__ == "__main__":
     #fit_als(f"als_fit_{current_time}", train, val, ALS_PARAMS, dataset_version)
     #fit_bm25recommender(f"bm25_fit_{current_time}", train, val, BM25_PARAMS, dataset_version)
     #fit_bpr(standard_mlflow_train_run_name, train, val, BPR_PARAMS, dataset_version)
-    run_sweep_als(f"als_grid_sweep_{current_time}", train, val, dataset_version)
+    fit_als(f"als_fit_with_scores_{current_time}", train, val, ALS_PARAMS, dataset_version)
 
 

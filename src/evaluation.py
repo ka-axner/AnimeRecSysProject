@@ -18,6 +18,12 @@ DATA_FOLDER = f"../data/processed for retrieval/2026-10-25_11"
 SAMPLE_SEED = 42
 SAMPLE_SIZE = 10_000
 
+def build_eval_filters(train: pd.DataFrame, val: pd.DataFrame):
+    # Полные вселенные БЕЗ сэмплирования: 10k/seed=42 сэмплирует сам evaluate_model
+    known_user_ids = np.unique(train["user_id"])
+    known_item_ids = np.unique(train["anime_id"])
+    return known_user_ids, known_item_ids
+
 def calculate_metrics(
         preds: dict,  # (user, week) -> список рекомендаций
         labels: dict,  # (user, week) -> релевантные
