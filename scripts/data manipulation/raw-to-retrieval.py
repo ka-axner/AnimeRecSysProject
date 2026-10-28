@@ -4,6 +4,9 @@ import os
 import time
 import polars as pl
 
+from src import preprocessing
+from src.features import mark_natural_negatives, user_score_to_weight
+from src.preprocessing import ensure_links_inegrity
 from src.utils import git_hash
 
 # Увеличиваем лимит кэша Polars до 80 ГБ на всякий
@@ -11,10 +14,12 @@ os.environ["POLARS_OOC_DISK_BUDGET_MB"] = "80_000"
 start_time = time.perf_counter()
 
 MIN_RATES_PER_USER = 5
+MIN_FRANCHISES_PER_USER = 5
 MIN_RATES_PER_ANIME = 40
 ALLOWED_STATUSES = ["completed", "watching", "dropped", "rewatching"]
+GARBAGE_KINDS = ["pv", "cm"]
 AVG_SCORE = 7.663
-VAL_SHARE = {"start": 11, "end": 4}   # 8 недель в val
+VAL_LIMITS = {"start": 11, "end": 4}   # 8 недель в val
 
 NOW = str(datetime.now().date()) + "_" + str(datetime.now().hour)
 
@@ -33,86 +38,45 @@ lf_users = pl.scan_parquet(RAW_USERS_PATH).select("id")
 lf_rates = pl.scan_parquet(RAW_RATES_PATH).select("rate_id", "user_id", "anime_id", "created_at", "score", "status")
 #------------------------------------------------------------------------------------------------
 
-# created_at -> week
-lf_rates = lf_rates.with_columns(
-    pl.col("created_at").str.to_datetime(time_zone="Europe/Moscow")
-).drop_nulls().with_columns(
-    pl.col("created_at").dt.truncate("1w").alias("week")
-).drop("created_at")
-last_week = (
-    lf_rates.select(pl.col("week").max())
-    .collect(engine="streaming")
-    .item()
-)
-print("Changed exact time to week")
+# created_at string -> week datetime
+lf_rates = preprocessing.convert_created_at_to_week_timestamp(lf_rates)
+last_week = preprocessing.extract_last_week_number(lf_rates)
+
+# aired_at string -> day datetime
+lf_anime = preprocessing.convert_aired_on_to_day_timestamp(lf_anime)
 
 # Удаление аномальных значений score
-lf_anime = lf_anime.filter(pl.col("score").is_null() | ((pl.col("score") >= 0) & (pl.col("score") <= 10)))
-lf_rates = lf_rates.filter(pl.col("score").is_null() | ((pl.col("score") >= 0) & (pl.col("score") <= 10)))
-# По идее тут еще надо привести средние значения в lf_anime в порядок, но у нас слишком мало аномальных скоров
-print("Anomalous scores deleted\n")
+lf_anime = preprocessing.filter_anomalous_scores(lf_anime)
+lf_rates = preprocessing.filter_anomalous_scores(lf_rates)
 
 # Удаление тех оценок, у которых status not in (completed, watching...)
-lf_rates = lf_rates.filter(pl.col("status").is_in(ALLOWED_STATUSES))
-print("Ensured allowed statuses\n")
+lf_rates = preprocessing.filter_unallowed_statuses(lf_rates, ALLOWED_STATUSES)
 
 # Удаление лишних типов контента (kind)
-lf_anime = lf_anime.filter(pl.col("kind").is_in(["pv", "cm"]).fill_null(False).not_())
-print("Filtered garbage content")
-
-# Определим негативы
-lf_rates = lf_rates.with_columns(
-    pl.when(
-        (pl.col("status") == "dropped") | (pl.col("score") <= 4)
-    ).then(False).otherwise(True).alias("is_positive")
-).drop("status")
-print("Written dropped statuses as negatives")
+lf_anime = preprocessing.filter_anomalous_scores(lf_anime)
 
 # Удаление дубликатов
-lf_users = lf_users.unique(subset=["id"], keep="any")
-lf_anime = lf_anime.unique(subset=["id"], keep="any")
-lf_rates = lf_rates.sort("week").unique(subset=["user_id", "anime_id"], keep="last")
-print("Duplicates deleted")
+lf_users = preprocessing.ensure_no_duplicates(lf_users)
+lf_anime = preprocessing.ensure_no_duplicates(lf_anime)
+lf_rates = preprocessing.ensure_no_duplicates(lf_rates)
+
+# Определим негативы
+lf_rates = mark_natural_negatives(lf_rates)
 
 # Score to weights
-lf_rates = lf_rates.with_columns(
-    pl.when(
-        (pl.col("score") == 0) | (pl.col("score").is_null())
-    ).then(5 * (AVG_SCORE - 6)).
-    when(
-        pl.col("score") == 5
-    ).then(1)
-    .when(
-        pl.col("score") == 6
-    ).then(3)
-    .when(
-        pl.col("score") >= 7
-    ).then(5 * (pl.col("score") - 6)).otherwise(0).alias("weight"),
-).drop("score")
-
+lf_rates = user_score_to_weight(lf_rates, AVG_SCORE)
 
 # Making sure that all anime are in rates, and all rates items are in anime
-lf_rates = lf_rates.join(lf_anime.select("id"), left_on="anime_id", right_on="id", how="semi")
-lf_anime = lf_anime.join(lf_rates.select("anime_id"), left_on="id", right_on="anime_id", how="semi")
-print("Incorrect links deleted\n")
+lf_anime, lf_rates = ensure_links_inegrity(lf_anime, lf_rates)
 
 # Making a correct time split
-lf_rates = lf_rates.with_columns(
-    weeks_ago=(
-        (pl.lit(last_week) - pl.col("week")).dt.total_days() // 7
-    ).cast(pl.Int32)
-)
-train_lf = lf_rates.filter(
-    (pl.col("weeks_ago") >= VAL_SHARE["start"] + 1)
-)
-val_lf = lf_rates.filter(
-    (pl.col("weeks_ago") <= VAL_SHARE["start"]) & (pl.col("weeks_ago") >= VAL_SHARE["end"])
-)
-print("Time split done")
+train_lf, val_lf = preprocessing.global_time_split(lf_rates, last_week, VAL_LIMITS)
 
 # Miminal thresholds filtering
-train_lf = train_lf.join(train_lf.group_by("user_id").agg(pl.len()).filter(pl.col("len") >= MIN_RATES_PER_USER), on="user_id", how="semi")
-train_lf = train_lf.join(train_lf.group_by("anime_id").agg(pl.len()).filter(pl.col("len") >= MIN_RATES_PER_ANIME), on="anime_id", how="semi")
+train_lf = preprocessing.filter_minimum_thresholds(train_lf, "user_id", MIN_RATES_PER_USER)
+train_lf = preprocessing.filter_minimum_thresholds_franchises(train_lf, "franchise", MIN_FRANCHISES_PER_USER)
+train_lf = preprocessing.filter_minimum_thresholds(train_lf, "anime_id", MIN_RATES_PER_ANIME)
+train_lf.drop("franchise")
 
 val_lf = val_lf.join(
     other=train_lf,
@@ -125,6 +89,9 @@ val_lf = val_lf.join(
     how="semi",
 )
 
+
+
+
 train_df = train_lf.collect(engine="streaming")
 val_df = val_lf.collect(engine="streaming")
 
@@ -135,9 +102,10 @@ val_df.write_parquet(OUTPUT_VAL_PATH)
 
 # Dataset summary
 params = {
-    "val_share": VAL_SHARE,
+    "val_limits": VAL_LIMITS,
     "avg_score": AVG_SCORE,
     "min_rates_per_user": MIN_RATES_PER_USER,
+    "min_franchises_per_user": MIN_FRANCHISES_PER_USER,
     "min_rates_per_anime": MIN_RATES_PER_ANIME,
     "allowed_statuses": ALLOWED_STATUSES,
 }

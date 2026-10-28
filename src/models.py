@@ -300,7 +300,7 @@ class BM25:
         return params
 
 class HybridRetriever:
-    def __init__(self, models, merge):
+    def __init__(self, models: list, merge):
         # Формат: (модель, квота), (модель, квота)
         self.models = models
         self.merge = merge
@@ -492,5 +492,28 @@ class BPR:
             self.known_item_ids = metadata["known items"]
 
         return params
+
+# TwoTowers
+class TwoTowers(nn.Module):
+    def __init__(self):
+        super().__init__()
+
+
+    def user_tower(self, x):
+        return x
+
+
+    def item_tower(self, x):
+        return x
+
+
+    def fit(self, train, val):
+        return
+
+
+    def predict(self, x):
+        return
+
+
 # LightGBM
 # Wide&Deep
