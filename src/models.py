@@ -1,4 +1,3 @@
-import os
 import pickle
 from pathlib import Path
 #os.environ["OPENBLAS_NUM_THREADS"] = "1"
@@ -15,6 +14,8 @@ import numpy as np
 
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.data import Dataset
+
 # BASELINE POPULARITY
 class BaselinePopularityModel:
     def __init__(self, train_df: pd.DataFrame, val_df: pd.DataFrame):
@@ -493,26 +494,143 @@ class BPR:
 
         return params
 
+
+# TwoTowers Dataset
+class TwoTowersDataset(Dataset):
+    def __init__(self, df: pd.DataFrame, max_genres_len):
+        self.df = df
+        self.max_genres_len = max_genres_len
+        self.pad_idx = 0
+
+
+    def __len__(self):
+        return len(self.df)
+
+
+    def __getitem__(self, idx):
+        row = self.df.iloc[idx]
+
+        # Genres padding
+        genres_list = list(row["genres"])
+        if len(row["genres"]) < self.max_genres_len:
+            # Дописываем pad_idx в конец списка
+            genres_list = genres_list + [self.pad_idx] * (self.max_genres_len - len(genres_list))
+
+        user_features = {
+            'user_id': torch.tensor(row['user_id'], dtype=torch.int32),
+            'user_avg_niche_value': torch.tensor(row['user_avg_niche_value'], dtype=torch.int32),
+            'user_std_niche_value': torch.tensor(row['user_std_niche_value'], dtype=torch.int32),
+        }
+
+        item_features = {
+            'item_id': torch.tensor(row['anime_id'], dtype=torch.int32),
+            'item_kind': torch.tensor(row['kind'], dtype=torch.int32),
+            'item_episodes': torch.tensor(row['episodes'], dtype=torch.int32),
+            'item_year': torch.tensor(row['air_year'], dtype=torch.int32),
+            'item_season': torch.tensor(row['air_season'], dtype=torch.int32),
+            'item_rating': torch.tensor(row['rating'], dtype=torch.int32),
+            'item_genres': torch.tensor(genres_list, dtype=torch.int32),
+            'item_studio': torch.tensor(row['studios'], dtype=torch.int32),
+        }
+
+        return user_features, item_features
+
+
 # TwoTowers
-class TwoTowers(nn.Module):
-    def __init__(self):
+class UserTower(nn.Module):
+    def __init__(self, num_users, num_niche_bins):
         super().__init__()
+        self.user_emb = nn.Embedding(num_users + 1, 64)
+        self.niche_avg_emb = nn.Embedding(num_niche_bins, 16)
+        self.niche_std_emb = nn.Embedding(num_niche_bins, 16)
+        self.user_tower = nn.Sequential(
+            nn.Linear(64 + 16 + 16, 256),
+            nn.LeakyReLU(),
+            nn.Dropout(0.2),
+            nn.Linear(256, 128),
+            nn.LeakyReLU(),
+            nn.Dropout(0.2),
+            nn.Linear(128, 64),
+        )
 
+    def forward(self, user_id, user_avg_niche, user_std_niche):
+        user_emb = self.user_emb(user_id)
+        niche_avg_emb = self.niche_avg_emb(user_avg_niche)
+        niche_std_emb = self.niche_std_emb(user_std_niche)
 
-    def user_tower(self, x):
+        x = torch.cat([user_emb, niche_avg_emb, niche_std_emb], dim=1)
+        x = self.user_tower(x)
         return x
 
 
-    def item_tower(self, x):
+class ItemTower(nn.Module):
+    def __init__(self, num_items, num_kinds, num_episodes, num_years, num_seasons, num_ratings, num_genres, num_studios):
+        super().__init__()
+        self.item_emb = nn.Embedding(num_items, 32)
+        self.kind_emb = nn.Embedding(num_kinds, 16)
+        self.episodes_emb = nn.Embedding(num_episodes, 16)
+        self.year_emb = nn.Embedding(num_years, 16)
+        self.season_emb = nn.Embedding(num_seasons, 16)
+        self.rating_emb = nn.Embedding(num_ratings, 16)
+        self.genres_emb = nn.EmbeddingBag(num_genres, 32, padding_idx=0)
+        self.studio_emb = nn.Embedding(num_studios, 16)
+        self.item_tower = nn.Sequential(
+            nn.Linear(32 + 16 + 16 + 16 + 16 + 16 + 32 + 16, 256),
+            nn.LeakyReLU(),
+            nn.Dropout(0.2),
+            nn.Linear(256, 128),
+            nn.LeakyReLU(),
+            nn.Dropout(0.2),
+            nn.Linear(128, 64)
+        )
+
+
+    def forward(self, item_id, item_kind, item_episodes, item_year, item_season, item_rating, item_genres, item_studio):
+        item_emb = self.item_emb(item_id)
+        kind_emb = self.kind_emb(item_kind)
+        episodes_emb = self.episodes_emb(item_episodes)
+        year_emb = self.year_emb(item_year)
+        season_emb = self.season_emb(item_season)
+        rating_emb = self.rating_emb(item_rating)
+        genres_emb = self.genres_emb(item_genres)
+        studio_emb = self.studio_emb(item_studio)
+
+        x = torch.cat([item_emb, kind_emb, episodes_emb, year_emb, season_emb, rating_emb, genres_emb, studio_emb], dim=1)
+        x = self.item_tower(x)
         return x
 
 
-    def fit(self, train, val):
-        return
+class TwoTowers(nn.Module):
+    def __init__(self, num_users, num_niche_bins, num_items, num_kinds, num_episodes, num_years, num_seasons, num_ratings, num_genres, num_studios):
+        super().__init__()
+        self.user_tower = UserTower(num_users, num_niche_bins)
+        self.item_tower = ItemTower(num_items, num_kinds, num_episodes, num_years, num_seasons, num_ratings, num_genres, num_studios)
+        self.temperature = nn.Parameter(torch.tensor(0.07))
 
 
-    def predict(self, x):
-        return
+    def forward(self, user_features, item_features):
+        user_vector = self.user_tower(
+            user_features['user_id'],
+            user_features['user_avg_niche_value'],
+            user_features['user_std_niche_value'],
+        )
+        item_vector = self.item_tower(
+            item_features["item_id"],
+            item_features["item_kind"],
+            item_features["item_episodes"],
+            item_features["item_year"],
+            item_features["item_season"],
+            item_features["item_rating"],
+            item_features["item_genres"],
+            item_features["item_studio"],
+        )
+
+        user_vector = F.normalize(user_vector, p=2, dim=1)
+        item_vector = F.normalize(item_vector, p=2, dim=1)
+
+        scores = user_vector @ item_vector.T
+        return scores / self.temperature
+
 
 
 # LightGBM

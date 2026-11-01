@@ -1,7 +1,11 @@
 import math
 
+import polars as pl
+import torch
 from matplotlib import pyplot as plt
-
+from torch import nn
+from torch.utils.data import DataLoader
+from tqdm import tqdm
 import src.config as config
 import itertools
 import json
@@ -9,13 +13,17 @@ import src.models as models
 import pandas as pd
 from datetime import datetime
 from src.evaluation import evaluate_model, build_eval_filters
+from src.models import TwoTowersDataset
 from src.utils import git_hash, flatten_k_metrics
 import mlflow
 import mlflow.data
 
 config.init_mlflow()
-TRAIN_PATH = "../data/processed for retrieval/2026-10-25_11/train.parquet"
-VAL_PATH = "../data/processed for retrieval/2026-10-25_11/val.parquet"
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+print(f"Using device: {device}")
+TRAIN_PATH = "../data/processed for retrieval/2026-11-01_13/train.parquet"
+VAL_PATH = "../data/processed for retrieval/2026-11-01_13/val.parquet"
+MAPPINGS_PATH  = "../data/processed for retrieval/2026-11-01_13/mapping.json"
 CHECKPOINTS_PATH = "../models/"
 
 # Params
@@ -23,6 +31,7 @@ K = 800
 ALS_PARAMS = {'factors': 256, 'regularization': 1.0, 'alpha': 10, 'iterations': 20}
 BM25_PARAMS = {"K1": 1.2, "B": 0.75}
 BPR_PARAMS = {"factors": 32, "lr": 1e-3, "regularization": 1e-3}
+TWO_TOWERS_PARAMS = {"lr": 1e-3, "weight_decay": 1e-4, "max_genres_len": 8, "batch_size": 2048, "num_epochs": 5}
 
 # Grids
 ALS_GRID = {"factors": [256], "regularization": [1.0], "alpha": [1, 2.5, 5, 10], "iterations": [20]}
@@ -457,9 +466,109 @@ def run_sweep_hybrid(run_name, models_list, val: pd.DataFrame, dataset_version, 
         mlflow.log_param("Best output mode", best_output_mode)
         print(f"Best recall: {best_recall}, best hitrate: {best_hitrate}")
 
+
+def fit_two_towers(run_name: str, train: pd.DataFrame, val: pd.DataFrame, params: dict, mappings: dict):
+    # ---------------------------------------------------------------------------
+
+    train_dataset = TwoTowersDataset(train, params["max_genres_len"])
+    val_dataset = TwoTowersDataset(val, params["max_genres_len"])
+
+    print("Before dataloader creation")
+    train_dataloader = DataLoader(
+        dataset=train_dataset,
+        batch_size=params["batch_size"],
+        shuffle=True,
+        pin_memory=False,
+        num_workers=0,
+    )
+    val_dataloader = DataLoader(
+        dataset=val_dataset,
+        batch_size=params["batch_size"],
+        shuffle=True,
+        pin_memory=False,
+        num_workers=0,
+    )
+    print("After dataloader creation")
+
+    with mlflow.start_run(run_name=run_name):
+        model = models.TwoTowers(
+            num_users=len(mappings["users_map"]) + 1,
+            num_niche_bins=mappings["user_niche_bin_num"],
+            num_items=len(mappings["items_map"]) + 1,
+            num_kinds=len(mappings["kinds_map"]) + 1,
+            num_episodes=len(mappings["episodes_map"]) + 1,
+            num_years=len(mappings["years_map"]) + 1,
+            num_seasons=len(mappings["seasons_map"]) + 1,
+            num_ratings=len(mappings["ratings_map"]) + 1,
+            num_genres=len(mappings["genres_map"]) + 1,
+            num_studios=len(mappings["studios_map"]) + 2,
+        ).to(device, non_blocking=True)
+        criterion = nn.CrossEntropyLoss()
+        optimizer = torch.optim.AdamW(model.parameters(), lr=params["lr"], weight_decay=params["weight_decay"])   # Base lr = 1e-3, base decay = 1e-4
+
+        NUM_EPOCHS = params["num_epochs"]
+
+        for epoch in range(NUM_EPOCHS):
+            print(f"\n=== Эпоха {epoch + 1}/{NUM_EPOCHS} ===")
+            model.train()
+            train_loss = 0.0
+
+            pbar = tqdm(train_dataloader, desc="Training")
+            for step, (user_features, item_features) in enumerate(pbar):
+                optimizer.zero_grad()
+                # Переносим ВСЕ входные тензоры на GPU внутри словарей
+                user_features = {k: v.to(device, non_blocking=True) for k, v in user_features.items()}
+                item_features = {k: v.to(device, non_blocking=True) for k, v in item_features.items()}
+
+                # Making sure last batch doesnt cause crash
+                batch_size = len(next(iter(user_features.values())))
+                if batch_size < 2:
+                    continue
+
+                logits = model(user_features, item_features)
+                targets = torch.arange(batch_size, device=device)
+
+
+                loss = criterion(logits, targets)
+                loss.backward()
+                optimizer.step()
+                train_loss += loss.item()
+
+                if step % 100 == 0:
+                    print(f"Батч {step} | Текущий Loss: {loss.item():.4f}")
+
+            model.eval()
+            val_loss = 0.0
+            with torch.no_grad():
+                for user_features, item_features in val_dataloader:
+                    # Перенос данных на GPU
+                    user_features = {k: v.to(device) for k, v in user_features.items()}
+                    item_features = {k: v.to(device) for k, v in item_features.items()}
+
+                    # Making sure last batch doesnt cause crash
+                    batch_size = len(next(iter(user_features.values())))
+                    if batch_size < 2:
+                        continue
+
+                    targets = torch.arange(batch_size, device=device)
+
+                    # Считаем предсказания
+                    logits = model(user_features, item_features)
+                    loss = criterion(logits, targets)
+
+                    val_loss += loss.item()
+
+            avg_val_loss = val_loss / len(val_dataloader)
+            print(f"-> Итог валидации | Средний Val Loss: {avg_val_loss:.4f}")
+
+
 if __name__ == "__main__":
-    train = pd.read_parquet(TRAIN_PATH, columns=["user_id", "anime_id", "is_positive", "week"])
-    val = pd.read_parquet(VAL_PATH, columns=["user_id", "anime_id", "is_positive", "week"])
+    # Loading train, val, and meta data
+    train = pl.read_parquet(TRAIN_PATH).to_pandas()
+    val = pl.read_parquet(VAL_PATH).to_pandas()
+
+    with open(MAPPINGS_PATH, "r", encoding="utf-8") as f:
+        mappings = json.load(f)
 
     # Отсекаем prepared negatives
     train = train[train["is_positive"]]
@@ -470,11 +579,4 @@ if __name__ == "__main__":
     dataset_version = TRAIN_PATH.split("/")[-2].split(".")[0]
     # Grids
     # Main -----------------------------------------------------------------------------------
-    als_path = "../models/ALS/2026-10-26_04-16-44 0.3627/"
-    bm25_path = "../models/BM25/2026-10-26_05-07-38 0.2031/"
-    popularity_model = models.BaselinePopularityModel(train, val)
-    als_model = models.ALS(0, 0, 0, 0)
-    als_model.load(als_path)
-    bm25_model = models.BM25(0, 0)
-    bm25_model.load(bm25_path)
-    run_sweep_hybrid(f"run_sweep_hybrid_{current_time}", [popularity_model, als_model, bm25_model], val, dataset_version)
+    fit_two_towers(f"run_train_debug_two_tower_{current_time}", train, val, TWO_TOWERS_PARAMS, mappings)

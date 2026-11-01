@@ -10,74 +10,49 @@ def mark_natural_negatives(lf: pl.LazyFrame) -> pl.LazyFrame:
         pl.when(
             (pl.col("status") == "dropped") | (pl.col("score") <= 4)
         ).then(False).otherwise(True).alias("is_positive")
-    ).drop("status")
+    )
     print("Written dropped statuses as negatives")
 
     return lf
 
-
-def user_score_to_weight(lf: pl.LazyFrame, avg_score: float) -> pl.LazyFrame:
-    lf = lf.with_columns(
-        pl.when(
-            (pl.col("score") == 0) | (pl.col("score").is_null())
-        ).then(5 * (avg_score - 6)).
-        when(
-            pl.col("score") == 5
-        ).then(1)
-        .when(
-            pl.col("score") == 6
-        ).then(3)
-        .when(
-            pl.col("score") >= 7
-        ).then(5 * (pl.col("score") - 6)).otherwise(0).alias("score_weight"),
-    ).drop("score")
-
-    return lf
-
-
 def encode_item_kind(lf: pl.LazyFrame, kind_map: dict) -> pl.LazyFrame:
-    map_kind = {"UNK": 0, "tv_special": 1, "movie": 2, "special": 3, "tv": 4, "ona": 5, "ova": 6}
     lf = lf.with_columns(
-        pl.col("kind").replace(kind_map, default=0).cast(pl.Int8)
+        pl.col("kind").replace_strict(kind_map, default=0).cast(pl.Int32)
     )
 
     return lf
 
-def encode_item_episodes(lf: pl.LazyFrame) -> pl.LazyFrame:
-    episodes_map = {"UNK": 0, "1": 1, "2-9": 2, "10-15": 3, "16-22": 4, "23-29": 5, "30-50": 6, "51+": 7}
+def encode_item_episodes(lf: pl.LazyFrame, episodes_map: dict) -> pl.LazyFrame:
     lf = lf.with_columns(
         pl.col("episodes").cut(
             breaks=[1.5, 9.5, 15.5, 22.5, 29.5, 49.5],
             labels=["1", "2-9", "10-15", "16-22", "23-29", "30-50", "51+"]
-        )
+        ).cast(pl.String)
     )
     lf = lf.with_columns(
-        pl.col("episodes").replace(episodes_map, default=0).cast(pl.Int8)
+        pl.col("episodes").replace_strict(episodes_map, default=0).cast(pl.String).cast(pl.Int32)
     )
 
     return lf
 
-def encode_item_air_year_season(lf: pl.LazyFrame) -> pl.LazyFrame:
-    year_map = {"UNK": 0, "1970-1990": 1, "1991-2000": 2, "2001-2005": 3, "2006-2010": 4, "2011-2015": 5, "2015-2020": 6, "2020+": 7}
-    season_map = {"UNK": 0,"winter": 1, "spring": 2, "summer": 3, "fall": 4}
+def encode_item_air_year_season(lf: pl.LazyFrame, year_map: dict, season_map: dict) -> pl.LazyFrame:
     lf = lf.with_columns(
-        pl.col("day").cut(
+        pl.col("day").dt.year().cut(
             breaks=[1990.5, 2000.5, 2005.5, 2010.5, 2015.5, 2020.5],
             labels=["1970-1990", "1991-2000", "2001-2005", "2006-2010", "2011-2015", "2015-2020", "2020+"]
-        ).alias("air_year"),
-        ((pl.col("day").str.to_datetime().dt.month() - 1) // 3).alias("air_season"),
-    ).drop("day")
+        ).cast(pl.String).alias("air_year"),
+        ((pl.col("day").dt.month() - 1) // 3).cast(pl.String).cast(pl.String).alias("air_season"),
+    )
     lf = lf.with_columns(
-        pl.col("air_year").replace(year_map, default=0).cast(pl.Int8),
-        pl.col("air_season").replace(season_map, default=0).cast(pl.Int8),
+        pl.col("air_year").replace_strict(year_map, default=0).cast(pl.String).cast(pl.Int32),
+        pl.col("air_season").replace_strict(season_map, default=0).cast(pl.String).cast(pl.Int32),
     )
 
     return lf
 
-def encode_item_rating(lf: pl.LazyFrame) -> pl.LazyFrame:
-    rating_map = {"<UNK>": 0, "pg": 1, "r": 2, "pg_13": 3, "g": 4, "r_plus": 5}
+def encode_item_rating(lf: pl.LazyFrame, rating_map: dict) -> pl.LazyFrame:
     lf = lf.with_columns(
-        pl.col("rating").replace(rating_map, default=0).cast(pl.Int8)
+        pl.col("rating").replace_strict(rating_map, default=0).cast(pl.Int32)
     )
 
     return lf
@@ -94,13 +69,13 @@ def map_genres(lf: pl.LazyFrame) -> dict:
 
     return genres_map
 
-def encode_item_genres(lf: pl.LazyFramem, genre_map: dict, max_genres_per_anime) -> pl.LazyFrame:
+def encode_item_genres(lf: pl.LazyFrame, genre_map: dict, max_genres_per_anime) -> pl.LazyFrame:
     lf = lf.with_columns(
-        pl.col("genres").str.split(", ")[:max_genres_per_anime]
+        pl.col("genres").str.split(", ").list.slice(0, max_genres_per_anime)
     )
     lf = lf.with_columns(
         pl.col("genres").list.eval(
-            pl.element().replace(genre_map, default=0).cast(pl.Int8)
+            pl.element().replace_strict(genre_map, default=0).cast(pl.Int32)
         )
     )
 
@@ -136,9 +111,35 @@ def encode_item_studios(lf: pl.LazyFrame, studios_map: dict, min_anime_per_studi
     final_map = {**studios_map, **rare_map}
 
     return lf.with_columns(
-        pl.col("studios").replace(final_map, default=0).cast(pl.Int8)
+        pl.col("studios").replace_strict(final_map, default=0).cast(pl.Int32)
     )
 
+
+def map_users(lf_users: pl.LazyFrame) -> dict:
+    users_map = {user: idx + 1 for idx, user in enumerate(lf_users.collect()["id"])}
+
+    return users_map
+
+
+def map_items(lf_anime: pl.LazyFrame) -> dict:
+    items_map = {item: idx + 1 for idx, item in enumerate(lf_anime.collect()["id"])}
+
+    return items_map
+
+
+def encode_users(lf: pl.LazyFrame, users_map: dict) -> pl.LazyFrame:
+    lf = lf.with_columns(
+        pl.col("user_id").replace_strict(users_map, default=0).cast(pl.Int32)
+    )
+    return lf
+
+
+def encode_items(lf: pl.LazyFrame, items_map: dict) -> pl.LazyFrame:
+    lf = lf.with_columns(
+        pl.col("anime_id").replace_strict(items_map, default=0).cast(pl.Int32)
+    )
+
+    return lf
 
 def count_anime_niche_value(lf: pl.LazyFrame) -> pl.LazyFrame:
     anime_popularity = (
@@ -154,17 +155,23 @@ def count_anime_niche_value(lf: pl.LazyFrame) -> pl.LazyFrame:
     return anime_niche_value
 
 
-def add_user_niche_appeal(lf: pl.LazyFrame) -> pl.LazyFrame:
-    lf = lf.join(
-        other=count_anime_niche_value(lf),
+# разбить на корзины по квантилям, замаппить
+def add_user_niche_appeal(lf: pl.LazyFrame, train_lf: pl.LazyFrame, bin_num) -> pl.LazyFrame:
+    user_niche_appeal = lf.join(
+        other=count_anime_niche_value(train_lf),
         on="anime_id",
         how="left",
-    ).groupby("user_id").agg(
-        (pl.sum("anime_niche_value") / pl.len()).alias("user_avg_niche_value")
+    ).group_by("user_id").agg(
+        pl.mean("anime_niche_value").alias("user_avg_niche_value"),
+        pl.std("anime_niche_value").alias("user_std_niche_value"),
+    ).with_columns(
+        pl.col("user_avg_niche_value").qcut(bin_num, labels=[str(i) for i in range(bin_num)], allow_duplicates=True).cast(pl.String).cast(pl.Int32),
+        pl.col("user_std_niche_value").qcut(bin_num, labels=[str(i) for i in range(bin_num)], allow_duplicates=True).cast(pl.String).cast(pl.Int32),
     )
-    return lf
+
+    return lf.join(user_niche_appeal, on="user_id", how="left")
 
 
 # Берем топ N последних просмотров пользователя. Если они недавние -
 def add_user_top_n_latest_rates(lf: pl.LazyFrame, n_latest) -> pl.LazyFrame:
-    return
+    return lf

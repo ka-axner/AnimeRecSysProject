@@ -1,11 +1,10 @@
-import pandas as pd
+from datetime import datetime
 import polars as pl
-from polars import LazyFrame
 
 
 def convert_created_at_to_week_timestamp(lf: pl.LazyFrame) -> pl.LazyFrame:
     lf = lf.with_columns(
-        pl.col("created_at").str.to_datetime(time_zone="Europe/Moscow")
+        pl.col("created_at").str.to_datetime(time_zone="utc").dt.replace_time_zone("Europe/Moscow", non_existent="null", ambiguous="latest")
     ).drop_nulls().with_columns(
         pl.col("created_at").dt.truncate("1w").alias("week")
     ).drop("created_at")
@@ -15,7 +14,7 @@ def convert_created_at_to_week_timestamp(lf: pl.LazyFrame) -> pl.LazyFrame:
 
 def convert_aired_on_to_day_timestamp(lf: pl.LazyFrame) -> pl.LazyFrame:
     lf = lf.with_columns(
-        pl.col("aired_on").str.to_datetime(time_zone="Europe/Moscow")
+        pl.col("aired_on").str.to_datetime(time_zone="utc").dt.replace_time_zone("Europe/Moscow", non_existent="null", ambiguous="latest")
     ).drop_nulls().with_columns(
         pl.col("aired_on").dt.truncate("1d").alias("day")
     ).drop("aired_on")
@@ -23,7 +22,7 @@ def convert_aired_on_to_day_timestamp(lf: pl.LazyFrame) -> pl.LazyFrame:
     return lf
 
 
-def extract_last_week_number(lf: pl.LazyFrame) -> int:
+def extract_last_week_number(lf: pl.LazyFrame) -> datetime:
     last_week = (
     lf.select(pl.col("week").max())
     .collect(engine="streaming")
@@ -55,9 +54,9 @@ def filter_garbage_kinds(lf: pl.LazyFrame, garbabge_kinds: list[str]) -> pl.Lazy
     return lf
 
 
-def ensure_no_duplicates(lf: pl.LazyFrame) -> pl.LazyFrame:
+def ensure_no_duplicates(lf: pl.LazyFrame, subset) -> pl.LazyFrame:
     # Удаление дубликатов
-    lf = lf.unique(subset=["id"], keep="any")
+    lf = lf.unique(subset=subset, keep="any")
     print("Duplicates deleted")
 
     return lf
@@ -84,13 +83,12 @@ def filter_minimum_thresholds_franchises(lf: pl.LazyFrame, column: str, minimal_
     count_col = pl.len().over(column)
     condition = (
             (count_col >= minimal_threshold) |
-            pl.col(column).is_null() |
-            pl.col(column).is_nan()
+            pl.col(column).is_null()
     )
     lf = lf.filter(condition)
     return lf
 
-def global_time_split(lf: pl.LazyFrame, last_week: int, val_limits: dict) -> tuple[pl.LazyFrame, pl.LazyFrame]:
+def global_time_split(lf: pl.LazyFrame, last_week: datetime, val_limits: dict) -> tuple[pl.LazyFrame, pl.LazyFrame]:
     lf = lf.with_columns(
         weeks_ago=(
                 (pl.lit(last_week) - pl.col("week")).dt.total_days() // 7
