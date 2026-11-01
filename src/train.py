@@ -21,9 +21,9 @@ import mlflow.data
 config.init_mlflow()
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 print(f"Using device: {device}")
-TRAIN_PATH = "../data/processed for retrieval/2026-11-01_13/train.parquet"
-VAL_PATH = "../data/processed for retrieval/2026-11-01_13/val.parquet"
-MAPPINGS_PATH  = "../data/processed for retrieval/2026-11-01_13/mapping.json"
+TRAIN_PATH = "../data/processed for retrieval/2026-11-01_17/train.parquet"
+VAL_PATH = "../data/processed for retrieval/2026-11-01_17/val.parquet"
+MAPPINGS_PATH  = "../data/processed for retrieval/2026-11-01_17/mapping.json"
 CHECKPOINTS_PATH = "../models/"
 
 # Params
@@ -31,7 +31,7 @@ K = 800
 ALS_PARAMS = {'factors': 256, 'regularization': 1.0, 'alpha': 10, 'iterations': 20}
 BM25_PARAMS = {"K1": 1.2, "B": 0.75}
 BPR_PARAMS = {"factors": 32, "lr": 1e-3, "regularization": 1e-3}
-TWO_TOWERS_PARAMS = {"lr": 1e-3, "weight_decay": 1e-4, "max_genres_len": 8, "batch_size": 2048, "num_epochs": 5}
+TWO_TOWERS_PARAMS = {"lr": 1e-3, "weight_decay": 1e-4, "max_genres_len": 8, "batch_size": 8192, "num_epochs": 5}
 
 # Grids
 ALS_GRID = {"factors": [256], "regularization": [1.0], "alpha": [1, 2.5, 5, 10], "iterations": [20]}
@@ -478,14 +478,14 @@ def fit_two_towers(run_name: str, train: pd.DataFrame, val: pd.DataFrame, params
         dataset=train_dataset,
         batch_size=params["batch_size"],
         shuffle=True,
-        pin_memory=False,
+        pin_memory=True,
         num_workers=0,
     )
     val_dataloader = DataLoader(
         dataset=val_dataset,
         batch_size=params["batch_size"],
         shuffle=True,
-        pin_memory=False,
+        pin_memory=True,
         num_workers=0,
     )
     print("After dataloader creation")
@@ -504,7 +504,14 @@ def fit_two_towers(run_name: str, train: pd.DataFrame, val: pd.DataFrame, params
             num_studios=len(mappings["studios_map"]) + 2,
         ).to(device, non_blocking=True)
         criterion = nn.CrossEntropyLoss()
-        optimizer = torch.optim.AdamW(model.parameters(), lr=params["lr"], weight_decay=params["weight_decay"])   # Base lr = 1e-3, base decay = 1e-4
+        no_decay = [n for n, _ in model.named_parameters() if "emb" in n or "temperature" in n]
+        optimizer = torch.optim.AdamW(
+            [
+                {"params": [p for n, p in model.named_parameters() if n in no_decay], "weight_decay": 0.0},
+                {"params": [p for n, p in model.named_parameters() if n not in no_decay], "weight_decay": params["weight_decay"]},
+            ],
+            lr=params["lr"],
+        )
 
         NUM_EPOCHS = params["num_epochs"]
 
@@ -528,22 +535,21 @@ def fit_two_towers(run_name: str, train: pd.DataFrame, val: pd.DataFrame, params
                 logits = model(user_features, item_features)
                 targets = torch.arange(batch_size, device=device)
 
-
                 loss = criterion(logits, targets)
                 loss.backward()
                 optimizer.step()
                 train_loss += loss.item()
 
                 if step % 100 == 0:
-                    print(f"Батч {step} | Текущий Loss: {loss.item():.4f}")
+                    print(f"Батч {step} | Текущий Loss: {loss.item():.4f} | Температура: {model.temperature.item():.4f}")
 
             model.eval()
             val_loss = 0.0
             with torch.no_grad():
                 for user_features, item_features in val_dataloader:
                     # Перенос данных на GPU
-                    user_features = {k: v.to(device) for k, v in user_features.items()}
-                    item_features = {k: v.to(device) for k, v in item_features.items()}
+                    user_features = {k: v.to(device, non_blocking=True) for k, v in user_features.items()}
+                    item_features = {k: v.to(device, non_blocking=True) for k, v in item_features.items()}
 
                     # Making sure last batch doesnt cause crash
                     batch_size = len(next(iter(user_features.values())))
@@ -560,7 +566,7 @@ def fit_two_towers(run_name: str, train: pd.DataFrame, val: pd.DataFrame, params
 
             avg_val_loss = val_loss / len(val_dataloader)
             print(f"-> Итог валидации | Средний Val Loss: {avg_val_loss:.4f}")
-
+        torch.save(model.state_dict(), CHECKPOINTS_PATH + f"TwoTowers/{NUM_EPOCHS}_{val_loss:.4f}.pth")
 
 if __name__ == "__main__":
     # Loading train, val, and meta data
@@ -569,10 +575,6 @@ if __name__ == "__main__":
 
     with open(MAPPINGS_PATH, "r", encoding="utf-8") as f:
         mappings = json.load(f)
-
-    # Отсекаем prepared negatives
-    train = train[train["is_positive"]]
-    val = val[val["is_positive"]]
 
     current_time = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     standard_mlflow_train_run_name = f"run_train_debug_{current_time}"

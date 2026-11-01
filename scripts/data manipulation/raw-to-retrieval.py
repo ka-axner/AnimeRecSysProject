@@ -3,7 +3,7 @@ from datetime import datetime
 import os
 import time
 import polars as pl
-
+from src.utils import to_npy
 from src import preprocessing
 from src.features import mark_natural_negatives, add_user_niche_appeal, encode_item_kind, \
     encode_item_episodes, encode_item_air_year_season, encode_item_rating, map_genres, map_studios, encode_item_genres, \

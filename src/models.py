@@ -497,40 +497,62 @@ class BPR:
 
 # TwoTowers Dataset
 class TwoTowersDataset(Dataset):
-    def __init__(self, df: pd.DataFrame, max_genres_len):
-        self.df = df
+    def __init__(self, df: pd.DataFrame, max_genres_len: int):
         self.max_genres_len = max_genres_len
         self.pad_idx = 0
 
+        # 1. Заранее переводим простые колонки в NumPy массивы (это намного быстрее, чем iloc)
+        self.user_ids = df['user_id'].to_numpy(dtype=np.int32)
+        self.user_avg = df['user_avg_niche_value'].to_numpy(dtype=np.int32)
+        self.user_std = df['user_std_niche_value'].to_numpy(dtype=np.int32)
+
+        self.item_ids = df['anime_id'].to_numpy(dtype=np.int32)
+        self.item_kinds = df['kind'].to_numpy(dtype=np.int32)
+        self.item_episodes = df['episodes'].to_numpy(dtype=np.int32)
+        self.item_years = df['air_year'].to_numpy(dtype=np.int32)
+        self.item_seasons = df['air_season'].to_numpy(dtype=np.int32)
+        self.item_ratings = df['rating'].to_numpy(dtype=np.int32)
+        self.item_studios = df['studios'].to_numpy(dtype=np.int32)
+
+        # 2. Векторизованный паддинг жанров (создаем одну большую матрицу заранее)
+        # Предполагаем, что df["genres"] — это списки или массивы
+        genres_nested = df["genres"].values
+        num_rows = len(df)
+
+        # Инициализируем матрицу нулями (наш pad_idx)
+        genres_matrix = np.full((num_rows, self.max_genres_len), self.pad_idx, dtype=np.int32)
+
+        # Заполняем матрицу жанрами с обрезкой по max_genres_len
+        for i, g in enumerate(genres_nested):
+            length = min(len(g), self.max_genres_len)
+            if length > 0:
+                genres_matrix[i, :length] = g[:length]
+
+        self.item_genres = genres_matrix
+        self.length = num_rows
+
 
     def __len__(self):
-        return len(self.df)
+        return self.length
 
 
     def __getitem__(self, idx):
-        row = self.df.iloc[idx]
-
-        # Genres padding
-        genres_list = list(row["genres"])
-        if len(row["genres"]) < self.max_genres_len:
-            # Дописываем pad_idx в конец списка
-            genres_list = genres_list + [self.pad_idx] * (self.max_genres_len - len(genres_list))
-
+        # Теперь здесь нет никаких тяжелых конвертаций и циклов
         user_features = {
-            'user_id': torch.tensor(row['user_id'], dtype=torch.int32),
-            'user_avg_niche_value': torch.tensor(row['user_avg_niche_value'], dtype=torch.int32),
-            'user_std_niche_value': torch.tensor(row['user_std_niche_value'], dtype=torch.int32),
+            'user_id': torch.tensor(self.user_ids[idx], dtype=torch.int32),
+            'user_avg_niche_value': torch.tensor(self.user_avg[idx], dtype=torch.int32),
+            'user_std_niche_value': torch.tensor(self.user_std[idx], dtype=torch.int32),
         }
 
         item_features = {
-            'item_id': torch.tensor(row['anime_id'], dtype=torch.int32),
-            'item_kind': torch.tensor(row['kind'], dtype=torch.int32),
-            'item_episodes': torch.tensor(row['episodes'], dtype=torch.int32),
-            'item_year': torch.tensor(row['air_year'], dtype=torch.int32),
-            'item_season': torch.tensor(row['air_season'], dtype=torch.int32),
-            'item_rating': torch.tensor(row['rating'], dtype=torch.int32),
-            'item_genres': torch.tensor(genres_list, dtype=torch.int32),
-            'item_studio': torch.tensor(row['studios'], dtype=torch.int32),
+            'item_id': torch.tensor(self.item_ids[idx], dtype=torch.int32),
+            'item_kind': torch.tensor(self.item_kinds[idx], dtype=torch.int32),
+            'item_episodes': torch.tensor(self.item_episodes[idx], dtype=torch.int32),
+            'item_year': torch.tensor(self.item_years[idx], dtype=torch.int32),
+            'item_season': torch.tensor(self.item_seasons[idx], dtype=torch.int32),
+            'item_rating': torch.tensor(self.item_ratings[idx], dtype=torch.int32),
+            'item_genres': torch.tensor(self.item_genres[idx], dtype=torch.int32),
+            'item_studio': torch.tensor(self.item_studios[idx], dtype=torch.int32),
         }
 
         return user_features, item_features
@@ -553,12 +575,18 @@ class UserTower(nn.Module):
             nn.Linear(128, 64),
         )
 
-    def forward(self, user_id, user_avg_niche, user_std_niche):
+
+    def embedUserFeatures(self, user_id, user_avg_niche, user_std_niche):
         user_emb = self.user_emb(user_id)
         niche_avg_emb = self.niche_avg_emb(user_avg_niche)
         niche_std_emb = self.niche_std_emb(user_std_niche)
 
         x = torch.cat([user_emb, niche_avg_emb, niche_std_emb], dim=1)
+        return x
+
+
+    def forward(self, user_id, user_avg_niche, user_std_niche):
+        x = self.embedUserFeatures(user_id, user_avg_niche, user_std_niche)
         x = self.user_tower(x)
         return x
 
@@ -585,7 +613,7 @@ class ItemTower(nn.Module):
         )
 
 
-    def forward(self, item_id, item_kind, item_episodes, item_year, item_season, item_rating, item_genres, item_studio):
+    def embedItemFeatures(self, item_id, item_kind, item_episodes, item_year, item_season, item_rating, item_genres, item_studio):
         item_emb = self.item_emb(item_id)
         kind_emb = self.kind_emb(item_kind)
         episodes_emb = self.episodes_emb(item_episodes)
@@ -594,8 +622,12 @@ class ItemTower(nn.Module):
         rating_emb = self.rating_emb(item_rating)
         genres_emb = self.genres_emb(item_genres)
         studio_emb = self.studio_emb(item_studio)
-
         x = torch.cat([item_emb, kind_emb, episodes_emb, year_emb, season_emb, rating_emb, genres_emb, studio_emb], dim=1)
+
+        return x
+
+    def forward(self, item_id, item_kind, item_episodes, item_year, item_season, item_rating, item_genres, item_studio):
+        x = self.embedItemFeatures(item_id, item_kind, item_episodes, item_year, item_season, item_rating, item_genres, item_studio)
         x = self.item_tower(x)
         return x
 

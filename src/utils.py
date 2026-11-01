@@ -1,8 +1,9 @@
+from git import Repo
 
 
 def git_hash() -> str:
     try:
-        repo = git.Repo(search_parent_directories=True)
+        repo = Repo(search_parent_directories=True)
         dirty = "-dirty" if repo.is_dirty(untracked_files=True) else ""
         return repo.head.object.hexsha[:8] + dirty
     except Exception:

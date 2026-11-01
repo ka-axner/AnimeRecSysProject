@@ -156,17 +156,35 @@ def count_anime_niche_value(lf: pl.LazyFrame) -> pl.LazyFrame:
 
 
 # разбить на корзины по квантилям, замаппить
-def add_user_niche_appeal(lf: pl.LazyFrame, train_lf: pl.LazyFrame, bin_num) -> pl.LazyFrame:
-    user_niche_appeal = lf.join(
-        other=count_anime_niche_value(train_lf),
-        on="anime_id",
-        how="left",
-    ).group_by("user_id").agg(
-        pl.mean("anime_niche_value").alias("user_avg_niche_value"),
-        pl.std("anime_niche_value").alias("user_std_niche_value"),
-    ).with_columns(
-        pl.col("user_avg_niche_value").qcut(bin_num, labels=[str(i) for i in range(bin_num)], allow_duplicates=True).cast(pl.String).cast(pl.Int32),
-        pl.col("user_std_niche_value").qcut(bin_num, labels=[str(i) for i in range(bin_num)], allow_duplicates=True).cast(pl.String).cast(pl.Int32),
+def add_user_niche_appeal(lf: pl.LazyFrame, train_lf: pl.LazyFrame, bin_num: int) -> pl.LazyFrame:
+    # агрегаты и квантили — строго по train
+    user_stats = (
+        train_lf
+        .join(count_anime_niche_value(train_lf), on="anime_id", how="left")
+        .group_by("user_id")
+        .agg(
+            pl.mean("anime_niche_value").alias("user_avg_niche_value"),
+            pl.std("anime_niche_value").alias("user_std_niche_value"),
+        )
+        .with_columns(
+            # юзер с одной оценкой -> std = null; юзер без известных аниме -> всё null
+            pl.col("user_avg_niche_value").fill_null(0.0),
+            pl.col("user_std_niche_value").fill_null(0.0).fill_nan(0.0),
+        )
+        .with_columns(
+            pl.col("user_avg_niche_value").qcut(bin_num, labels=[str(i) for i in range(bin_num)], allow_duplicates=True).cast(pl.String).cast(pl.Int32),
+            pl.col("user_std_niche_value").qcut(bin_num, labels=[str(i) for i in range(bin_num)], allow_duplicates=True).cast(pl.String).cast(pl.Int32),
+        )
+    )
+
+    return (
+        lf
+        .join(user_stats, on="user_id", how="left")
+        .with_columns(
+            # холодные юзеры, которых не было в train, -> отдельная корзина bin_num
+            pl.col("user_avg_niche_value").fill_null(bin_num),
+            pl.col("user_std_niche_value").fill_null(bin_num),
+        )
     )
 
     return lf.join(user_niche_appeal, on="user_id", how="left")
